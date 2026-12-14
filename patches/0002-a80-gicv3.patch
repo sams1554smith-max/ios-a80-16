@@ -1,0 +1,221 @@
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+index 3ad743f..a80gic 100644
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -141,6 +141,20 @@ pe_init_fiq()
+ 		}
+ 	 }
+ 
++#if defined(A80)
++	/* GICv3 initialization for SDMMAGPIE (Galaxy A80) */
++	/* TrustZone owns Group 0, we use Group 1 NS for all interrupts */
++	
++	/* Enable GICv3 system register interface */
++	uint64_t sre = __builtin_arm_rsr64("ICC_SRE_EL1");
++	if (!(sre & 1)) {
++		wsr("ICC_SRE_EL1", sre | 1);
++		isb();
++	}
++
++	/* Configure GIC Distributor for Group 1 */
++	uint32_t gicd_ctlr = gicd_read32(GICD_CTLR);
++	gicd_ctlr |= GICD_CTLR_ARE_NS | GICD_CTLR_ENABLEGRP1A | GICD_CTLR_ENABLEGRP1;
++	gicd_write32(GICD_CTLR, gicd_ctlr);
++	while (gicd_read32(GICD_CTLR) & GICD_CTLR_RWP) { ; }
++
++	/* Configure Redistributor */
++	uintptr_t r = gicr_find_rd();
++	if (r) {
++		uint32_t waker = gicr_read32(r + GICR_WAKER);
++		if (waker & GICR_WAKER_PROCESSORSLEEP) {
++			gicr_write32(r + GICR_WAKER, waker & ~GICR_WAKER_PROCESSORSLEEP);
++			while (gicr_read32(r + GICR_WAKER) & GICR_WAKER_CHILDRENASLEEP) { ; }
++		}
++		/* All interrupts in Group 1 */
++		gicr_write32(r + GICR_IGROUPR0, 0xFFFFFFFF);
++		/* Set priorities */
++		for (int i = 0; i < 32; i++) gicr_write32(r + GICR_IPRIORITYR0 + i, 0xA0A0A0A0);
++		/* Enable virtual timer and IPI SGI */
++		gicr_write32(r + GICR_ISENABLER0, (1U << A80_VTIMER_INTID) | (1U << A80_IPI_SGI));
++	}
++#else
+ 	// Configure timers and legacy FIQ to be group 0
+ 	gicr_write32(GICR_IGROUPR0, 0x81FFFFFF);
+ 
+@@ -162,6 +176,7 @@ pe_init_fiq()
+ 	icc_ctlr &= ~ICC_CTLR_EOIMODE;
+ 	__builtin_arm_wsr64("ICC_CTLR_EL1", icc_ctlr);
+ 
++#endif /* A80 */
+ 	// Enable the forwarding of the vtimer interrupt
+ 	uint32_t gicd_ctlr = gicd_read32(GICD_CTLR);
+ 	gicd_ctlr |= GICD_CTLR_ENABLEGRP0;
+@@ -174,6 +189,14 @@ pe_init_fiq()
+ 	__builtin_arm_wsr64("ICC_IGRPEN0_EL1", 1);
+ 	__builtin_arm_isb(ISB_SY);
+ 
++#if defined(A80)
++	__builtin_arm_wsr64("ICC_BPR1_EL1", 0);
++	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 1);
++	__builtin_arm_isb(ISB_SY);
++#endif
++
+ }
+ #else
+ void
+diff --git a/osfmk/arm64/psci_helpers.c b/osfmk/arm64/psci_helpers.c
+new file mode 100644
+index 0000000..a80psci
+--- /dev/null
++++ b/osfmk/arm64/psci_helpers.c
+@@ -0,0 +1,85 @@
++/*
++ * PSCI helpers for Qualcomm sdmmagpie (Galaxy A80)
++ */
++#if defined(A80)
++#include <kern/kern_types.h>
++#include <arm/psci.h>
++#include <arm64/psci_helpers.h>
++
++/* PSCI function IDs */
++#define PSCI_VERSION          0x84000000
++#define PSCI_CPU_ON           0xC4000003
++#define PSCI_CPU_OFF          0x84000002
++#define PSCI_CPU_SUSPEND      0xC4000001
++#define PSCI_SYSTEM_RESET     0x84000009
++#define PSCI_FEATURES         0x8400000A
++#define SMCCC_VERSION         0x80000000
++
++/* PSCI return codes */
++#define PSCI_RET_SUCCESS      0
++#define PSCI_RET_NOT_SUPPORTED -1
++#define PSCI_RET_INVALID_PARAM -2
++#define PSCI_RET_DENIED       -3
++#define PSCI_RET_ALREADY_ON   -4
++#define PSCI_RET_ON_PENDING   -5
++#define PSCI_RET_INTERNAL_FAIL -6
++#define PSCI_RET_NOT_PRESENT  -7
++#define PSCI_RET_DISABLED     -8
++#define PSCI_RET_INVALID_ADDR -9
++
++uint64_t
++psci_smc(uint64_t fn, uint64_t x1, uint64_t x2, uint64_t x3)
++{
++	/* Use SMC conduit (not HVC) for Qualcomm TrustZone */
++	register uint64_t x0 __asm__("x0") = fn;
++	register uint64_t r1 __asm__("x1") = x1;
++	register uint64_t r2 __asm__("x2") = x2;
++	register uint64_t r3 __asm__("x3") = x3;
++	__asm__ volatile("smc #0"
++		: "+r"(x0), "+r"(r1), "+r"(r2), "+r"(r3)
++		: : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++		  "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	return x0;
++}
++
++/* Check if PSCI function is supported */
++int
++psci_function_supported(uint64_t fn)
++{
++	return psci_smc(PSCI_FEATURES, fn, 0, 0) == PSCI_RET_SUCCESS;
++}
++
++/* Bring up secondary CPU */
++int
++psci_cpu_on(uint64_t mpidr, uint64_t entry_point, uint64_t context)
++{
++	return psci_smc(PSCI_CPU_ON, mpidr, entry_point, context);
++}
++
++/* Power off current CPU */
++void
++psci_cpu_off(void)
++{
++	psci_smc(PSCI_CPU_OFF, 0, 0, 0);
++}
++
++/* System reset */
++void
++psci_system_reset(void)
++{
++	psci_smc(PSCI_SYSTEM_RESET, 0, 0, 0);
++}
++
++/* Get PSCI version */
++uint32_t
++psci_get_version(void)
++{
++	return (uint32_t)psci_smc(PSCI_VERSION, 0, 0, 0);
++}
++
++/* Get SMCCC version */
++uint32_t
++psci_get_smccc_version(void)
++{
++	return (uint32_t)psci_smc(SMCCC_VERSION, 0, 0, 0);
++}
++
++#endif /* A80 */
+diff --git a/osfmk/arm64/psci_helpers.h b/osfmk/arm64/psci_helpers.h
+new file mode 100644
+index 0000000..a80pscih
+--- /dev/null
++++ b/osfmk/arm64/psci_helpers.h
+@@ -0,0 +1,50 @@
++/*
++ * PSCI helpers for Qualcomm sdmmagpie (Galaxy A80)
++ */
++#if defined(A80)
++#ifndef _ARM64_PSCI_HELPERS_H_
++#define _ARM64_PSCI_HELPERS_H_
++
++#include <kern/kern_types.h>
++
++extern uint64_t psci_smc(uint64_t fn, uint64_t x1, uint64_t x2, uint64_t x3);
++extern int psci_function_supported(uint64_t fn);
++extern int psci_cpu_on(uint64_t mpidr, uint64_t entry_point, uint64_t context);
++extern void psci_cpu_off(void);
++extern void psci_system_reset(void);
++extern uint32_t psci_get_version(void);
++extern uint32_t psci_get_smccc_version(void);
++
++#endif /* _ARM64_PSCI_HELPERS_H_ */
++#endif /* A80 */
+diff --git a/osfmk/arm64/smp.c b/osfmk/arm64/smp.c
+index c40c6ea..a80smp 100644
+--- a/osfmk/arm64/smp.c
++++ b/osfmk/arm64/smp.c
+@@ -100,6 +100,35 @@ ml_cpu_up(ml_cpu_id_t cpuid)
+ #endif
+ 
++#if defined(A80)
++	/* Qualcomm sdmmagpie: use PSCI CPU_ON via SMC */
++	extern int psci_cpu_on(uint64_t mpidr, uint64_t entry_point, uint64_t context);
++
++	/* MPIDR format for A80: Aff1=0, Aff0=cpuid (0-7) */
++	uint64_t mpidr = (uint64_t)cpuid << 8;
++	int ret = psci_cpu_on(mpidr, ml_cpu_down_routine, 0);
++	if (ret != 0) {
++		panic("psci_cpu_on failed for cpu %d: %d", cpuid, ret);
++	}
++	return;
++#else
+ 	/* Standard ARM64 SMP bring-up via AP */
+ 	if (MLGetCPUUpFunction()) {
+ 		(*MLGetCPUUpFunction())(cpuid);
+ 	}
++#endif
+ }
+ 
+@@ -150,6 +179,15 @@ ml_cpu_down(void)
+ 	/* Standard power down */
+ 	__asm__ volatile("wfe");
+ 
++#if defined(A80)
++	extern void psci_cpu_off(void);
++	psci_cpu_off();
++#else
++	__asm__ volatile("wfe");
++#endif
++
+ }

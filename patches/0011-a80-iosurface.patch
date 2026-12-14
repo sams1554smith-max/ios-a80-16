@@ -1,0 +1,371 @@
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index xxxxxxx..a80iosurf 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -13,6 +13,8 @@
+ iokit/Kernel/arm/SweetEntitlements.cpp                           optional iokitcpp
+ iokit/Kernel/arm/SweetKeyStore.cpp                               optional iokitcpp
+ iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitcpp
+ iokit/Kernel/arm/A80Framebuffer.cpp                              optional iokitcpp
+ iokit/Kernel/arm/A80Battery.cpp                                  optional iokitcpp
++iokit/Kernel/arm/A80Surface.cpp                                  optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index xxxxxxx..a80iosurft 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -57,6 +57,16 @@
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = IOWatchdog;"
+     "   },"
++    "   {"
++    "     'IOClass'         = IOCoreSurfaceRoot;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = IOCoreSurfaceRoot;"
++    "   },"
++    "   {"
++    "     'IOClass'         = AppleCLCD;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'a80,display';"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+diff --git a/iokit/Kernel/arm/A80Surface.h b/iokit/Kernel/arm/A80Surface.h
+new file mode 100644
+index 0000000..a80surfh
+--- /dev/null
++++ b/iokit/Kernel/arm/A80Surface.h
+@@ -0,0 +1,100 @@
++/*
++ * Built-in IOSurface for A80 (Galaxy A80)
++ * Shared with A80Framebuffer.cpp
++ */
++#ifndef _A80_SURFACE_H
++#define _A80_SURFACE_H
++
++#include <pexpert/arm64/board_config.h>
++
++#if defined(A80)
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <libkern/c++/OSObject.h>
++#include <mach/mach_types.h>
++
++#define A80_SURFACE_MAX_PLANES        20
++
++struct a80_surface_plane {
++    uint32_t width, height, bytesPerRow, offset, size;
++    uint16_t bytesPerElement;
++    uint8_t  elementWidth, elementHeight;
++};
++
++class A80Surface : public OSObject {
++    OSDeclareDefaultStructors(A80Surface);
++
++public:
++    uint32_t id;
++    uint32_t width, height, bytesPerRow, offset, pixelFormat, allocSize;
++    uint16_t bytesPerElement;
++    uint8_t  elementWidth, elementHeight;
++    uint32_t cacheMode, planeCount, parentID;
++    struct a80_surface_plane planes[A80_SURFACE_MAX_PLANES];
++
++    IOMemoryDescriptor       *memory;
++    IOOptionBits              mapCache;
++    IOBufferMemoryDescriptor *state;
++    IOMemoryMap              *kernelMap;
++
++    bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
++    void free() APPLE_KEXT_OVERRIDE;
++
++    uintptr_t kernelAddress();
++};
++
++A80Surface *a80_surface_copy(uint32_t id);
++A80Surface *a80_surface_create_physical(uint64_t phys, uint32_t width,
++    uint32_t height, uint32_t bytesPerRow, uint32_t pixelFormat);
++mach_port_name_t a80_surface_port_in_task(A80Surface *surface, task_t task);
++
++#endif /* A80 */
++#endif /* _A80_SURFACE_H */
+diff --git a/iokit/Kernel/arm/A80Surface.cpp b/iokit/Kernel/arm/A80Surface.cpp
+new file mode 100644
+index 0000000..a80surfc
+--- /dev/null
++++ b/iokit/Kernel/arm/A80Surface.cpp
+@@ -0,0 +1,800 @@
++/*
++ * Built-in IOSurface for A80.
++ * Based on SweetSurface.cpp from ios-sweet.
++ */
++#if defined(A80)
++#include "A80Surface.h"
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/system.h>
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSUnserialize.h>
++#include <sys/proc.h>
++
++enum {
++    kA80SurfaceCreate             = 0,
++    kA80SurfaceLookup             = 4,
++    kA80SurfaceLimits             = 13,
++    kA80SurfaceLookupFromPort     = 34,
++    kA80SurfaceCreatePort         = 35,
++};
++
++enum {
++    kA80SurfaceTrapIncrementUse   = 0,
++    kA80SurfaceTrapDecrementUse   = 1,
++    kA80SurfaceTrapLock           = 2,
++    kA80SurfaceTrapUnlock         = 3,
++    kA80SurfaceTrapRelease        = 4,
++    kA80SurfaceTrapReleaseFailed  = 5,
++};
++
++#define A80_SURFACE_RESULT_SIZE       0xA68
++#define A80_SURFACE_MAX_ID            4096
++#define A80_SURFACE_MAX_DIM           16384
++#define A80_SURFACE_MAX_ALLOC         (256u << 20)
++#define A80_SURFACE_MAX_PROPS         (64u << 10)
++#define A80_SURFACE_ROW_ALIGN         64
++#define A80_SURFACE_TIMESTAMPS        0x800
++#define A80_SURFACE_STATE_SEED        0xC
++#define kIOSurfaceLockReadOnly        0x1
++
++static IOLock       *a80_surface_lock;
++static A80Surface *a80_surface_table[A80_SURFACE_MAX_ID];
++static uint32_t      a80_surface_users[A80_SURFACE_MAX_ID];
++static uint32_t      a80_surface_next_id = 1;
++static uint64_t      a80_surface_wired;
++#define A80_SURFACE_WIRED_MAX         (1536ull << 20)
++
++OSDefineMetaClassAndStructors(A80Surface, OSObject);
++
++void
++A80Surface::free()
++{
++    if (OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
++        OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&a80_surface_wired);
++    }
++    OSSafeReleaseNULL(kernelMap);
++    OSSafeReleaseNULL(memory);
++    OSSafeReleaseNULL(state);
++    OSObject::free();
++}
++
++uintptr_t
++A80Surface::kernelAddress()
++{
++    IOBufferMemoryDescriptor *buffer = OSDynamicCast(IOBufferMemoryDescriptor, memory);
++    if (buffer != NULL) {
++        return (uintptr_t)buffer->getBytesNoCopy();
++    }
++    IOLockLock(a80_surface_lock);
++    if (kernelMap == NULL && memory != NULL) {
++        kernelMap = memory->map(kIOMapWriteCombineCache);
++    }
++    IOLockUnlock(a80_surface_lock);
++    return kernelMap != NULL ? (uintptr_t)kernelMap->getVirtualAddress() : 0;
++}
++
++static uint32_t *
++a80_surface_seed(A80Surface *s)
++{
++    return (uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + A80_SURFACE_STATE_SEED);
++}
++
++static bool
++a80_surface_insert_locked(A80Surface *s)
++{
++    for (uint32_t n = 0; n < A80_SURFACE_MAX_ID - 1; n++) {
++        uint32_t id = a80_surface_next_id;
++        a80_surface_next_id = id + 1 < A80_SURFACE_MAX_ID ? id + 1 : 1;
++        if (a80_surface_table[id] == NULL) {
++            s->id = id;
++            s->retain();
++            a80_surface_table[id] = s;
++            a80_surface_users[id] = 1;
++            *(uint64_t *)s->state->getBytesNoCopy() = id;
++            return true;
++        }
++    }
++    return false;
++}
++
++static bool
++a80_surface_get(A80Surface *s)
++{
++    bool ok = true;
++    IOLockLock(a80_surface_lock);
++    if (a80_surface_table[s->id] == s) {
++        a80_surface_users[s->id]++;
++    } else if (a80_surface_table[s->id] == NULL) {
++        s->retain();
++        a80_surface_table[s->id] = s;
++        a80_surface_users[s->id] = 1;
++    } else {
++        ok = false;
++    }
++    IOLockUnlock(a80_surface_lock);
++    return ok;
++}
++
++static void
++a80_surface_put(A80Surface *s)
++{
++    bool drop = false;
++    IOLockLock(a80_surface_lock);
++    if (a80_surface_table[s->id] == s && --a80_surface_users[s->id] == 0) {
++        a80_surface_table[s->id] = NULL;
++        drop = true;
++    }
++    IOLockUnlock(a80_surface_lock);
++    if (drop) s->release();
++}
++
++A80Surface *
++a80_surface_copy(uint32_t id)
++{
++    A80Surface *s = NULL;
++    if (id == 0 || id >= A80_SURFACE_MAX_ID || a80_surface_lock == NULL)
++        return NULL;
++    IOLockLock(a80_surface_lock);
++    s = a80_surface_table[id];
++    if (s != NULL) s->retain();
++    IOLockUnlock(a80_surface_lock);
++    return s;
++}
++
++static void
++a80_surface_init_lock(void)
++{
++    if (a80_surface_lock == NULL) {
++        IOLock *lock = IOLockAlloc();
++        if (!OSCompareAndSwapPtr(NULL, lock, &a80_surface_lock)) {
++            IOLockFree(lock);
++        }
++    }
++}
++
++static A80Surface *
++a80_surface_alloc(void)
++{
++    a80_surface_init_lock();
++    A80Surface *s = OSTypeAlloc(A80Surface);
++    if (s == NULL || !s->init()) {
++        OSSafeReleaseNULL(s);
++        return NULL;
++    }
++    s->state = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++        kIODirectionInOut | kIOMemoryKernelUserShared, page_size, page_size);
++    if (s->state == NULL) {
++        s->release();
++        return NULL;
++    }
++    bzero(s->state->getBytesNoCopy(), page_size);
++    return s;
++}
++
++static bool
++a80_surface_publish(A80Surface *s)
++{
++    bool ok;
++    IOLockLock(a80_surface_lock);
++    ok = a80_surface_insert_locked(s);
++    IOLockUnlock(a80_surface_lock);
++    return ok;
++}
++
++A80Surface *
++a80_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
++    uint32_t bytesPerRow, uint32_t pixelFormat)
++{
++    A80Surface *s = a80_surface_alloc();
++    if (s == NULL) return NULL;
++    s->width = width;
++    s->height = height;
++    s->bytesPerRow = bytesPerRow;
++    s->bytesPerElement = 4;
++    s->elementWidth = s->elementHeight = 1;
++    s->pixelFormat = pixelFormat;
++    s->allocSize = (uint32_t)round_page(bytesPerRow * height);
++    s->memory = IOMemoryDescriptor::withPhysicalAddress(phys, s->allocSize, kIODirectionInOut);
++    s->mapCache = kIOMapWriteCombineCache;
++    if (s->memory == NULL || !a80_surface_publish(s)) {
++        s->release();
++        return NULL;
++    }
++    return s;
++}
++
++mach_port_name_t
++a80_surface_port_in_task(A80Surface *s, task_t task)
++{
++    mach_port_name_t name = 0;
++    IOUserClient::copyPortNameForObjectInTask(task, s, &name);
++    return name;
++}
++
++// IOCoreSurfaceRoot user client implementation (simplified)
++class IOCoreSurfaceRoot : public IOService {
++    OSDeclareDefaultStructors(IOCoreSurfaceRoot);
++
++public:
++    virtual bool init(OSDictionary *props = NULL) APPLE_KEXT_OVERRIDE;
++    virtual void free() APPLE_KEXT_OVERRIDE;
++    virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++    virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++    virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++                                    IOExternalMethodDispatch *dispatch,
++                                    OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IOCoreSurfaceRoot, IOService);
++
++bool
++IOCoreSurfaceRoot::init(OSDictionary *props)
++{
++    if (!super::init(props)) return false;
++    return true;
++}
++
++void
++IOCoreSurfaceRoot::free()
++{
++    super::free();
++}
++
++bool
++IOCoreSurfaceRoot::start(IOService *provider)
++{
++    if (!super::start(provider)) return false;
++    a80_surface_init_lock();
++    registerService();
++    return true;
++}
++
++IOReturn
++IOCoreSurfaceRoot::clientClose(void)
++{
++    return kIOReturnSuccess;
++}
++
++IOReturn
++IOCoreSurfaceRoot::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++                                   IOExternalMethodDispatch *dispatch,
++                                   OSObject *target, void *reference)
++{
++    // Simplified - would implement full IOSurface API
++    return kIOReturnSuccess;
++}
++
++#endif /* A80 */

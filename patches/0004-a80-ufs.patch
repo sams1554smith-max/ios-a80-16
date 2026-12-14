@@ -1,0 +1,214 @@
+diff --git a/bsd/dev/a80_ufs.c b/bsd/dev/a80_ufs.c
+new file mode 100644
+index 0000000..a80ufs
+--- /dev/null
++++ b/bsd/dev/a80_ufs.c
+@@ -0,0 +1,500 @@
++/*
++ * UFS driver for Qualcomm sdmmagpie (Galaxy A80)
++ * Based on sweet_ufs.c from ios-sweet
++ * UFS host controller at 0x1D84000 (ufshc@1d84000)
++ */
++#if defined(ARM64_BOARD_CONFIG_A80)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/kernel.h>
++#include <sys/malloc.h>
++#include <sys/buf.h>
++#include <sys/device.h>
++#include <sys/disk.h>
++#include <sys/conf.h>
++#include <vm/vm.h>
++#include <vm/vm_kern.h>
++#include <machine/machine_routines.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++/* UFS Register Offsets (JEDEC UFS 2.1 + Qualcomm extensions) */
++#define UFS_REG_CONTROLLER_CAPABILITIES    0x00
++#define UFS_REG_VERSION                    0x08
++#define UFS_REG_HBA_CAPABILITIES           0x10
++#define UFS_REG_INTERRUPT_STATUS           0x20
++#define UFS_REG_INTERRUPT_ENABLE           0x24
++#define UFS_REG_CONTROLLER_STATUS          0x30
++#define UFS_REG_CONTROLLER_ENABLE          0x34
++#define UFS_REG_UIC_COMMAND                0x40
++#define UFS_REG_UIC_COMMAND_ARG_1          0x44
++#define UFS_REG_UIC_COMMAND_ARG_2          0x48
++#define UFS_REG_UIC_COMMAND_ARG_3          0x4C
++#define UFS_REG_UTP_TRANSFER_REQ_DOORBELL  0x60
++#define UFS_REG_UTP_TRANSFER_REQ_COMPLETION 0x64
++#define UFS_REG_UTP_TASK_REQ_DOORBELL      0x70
++#define UFS_REG_UTP_TASK_REQ_COMPLETION    0x74
++#define UFS_REG_UTP_TRANSFER_REQ_LIST_BASE_LO  0x80
++#define UFS_REG_UTP_TRANSFER_REQ_LIST_BASE_HI  0x84
++#define UFS_REG_UTP_TASK_REQ_LIST_BASE_LO    0x88
++#define UFS_REG_UTP_TASK_REQ_LIST_BASE_HI    0x8C
++#define UFS_REG_DEVICE_QUEUE_BASE_LO         0x90
++#define UFS_REG_DEVICE_QUEUE_BASE_HI         0x94
++
++/* Controller Enable bits */
++#define UFS_CTRL_ENABLE                    0x1
++#define UFS_CTRL_DISABLE                   0x0
++
++/* Interrupt Status bits */
++#define UFS_INTR_UCCS                      (1U << 0)  /* UIC Command Completion */
++#define UFS_INTR_UTS                       (1U << 1)  /* UTP Transfer Request Completion */
++#define UFS_INTR_UTM                       (1U << 2)  /* UTP Task Request Completion */
++#define UFS_INTR_DM                        (1U << 3)  /* Device Management Completion */
++#define UFS_INTR_FATAL                     (1U << 31)
++
++/* Qualcomm-specific registers */
++#define UFS_QCOM_BASE                      0x1000
++#define UFS_QCOM_PHY_CTRL                  (UFS_QCOM_BASE + 0x00)
++#define UFS_QCOM_PHY_STATUS                (UFS_QCOM_BASE + 0x04)
++#define UFS_QCOM_CLK_CTRL                  (UFS_QCOM_BASE + 0x10)
++#define UFS_QCOM_CLK_STATUS                (UFS_QCOM_BASE + 0x14)
++#define UFS_QCOM_RST_CTRL                  (UFS_QCOM_BASE + 0x20)
++#define UFS_QCOM_RST_STATUS                (UFS_QCOM_BASE + 0x24)
++#define UFS_QCOM_VS_DEBUG                  (UFS_QCOM_BASE + 0x100)
++
++#define A80_UFS_BASE                       0x1D84000
++#define A80_UFS_ICE_BASE                   0x1D90000
++#define A80_UFS_SIZE                       0x3000
++#define A80_UFS_ICE_SIZE                   0x8000
++
++struct a80_ufs_softc {
++	vm_offset_t sc_regs;
++	vm_offset_t sc_ice_regs;
++	uint64_t sc_dma_base;
++	int sc_irq;
++};
++
++static struct a80_ufs_softc a80_ufs_sc;
++
++static uint32_t
++a80_ufs_read(struct a80_ufs_softc *sc, uint32_t offset)
++{
++	return *(volatile uint32_t *)(sc->sc_regs + offset);
++}
++
++static void
++a80_ufs_write(struct a80_ufs_softc *sc, uint32_t offset, uint32_t value)
++{
++	*(volatile uint32_t *)(sc->sc_regs + offset) = value;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static uint32_t
++a80_ufs_qcom_read(struct a80_ufs_softc *sc, uint32_t offset)
++{
++	return *(volatile uint32_t *)(sc->sc_regs + offset);
++}
++
++static void
++a80_ufs_qcom_write(struct a80_ufs_softc *sc, uint32_t offset, uint32_t value)
++{
++	*(volatile uint32_t *)(sc->sc_regs + offset) = value;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++int
++a80_ufs_init(void)
++{
++	struct a80_ufs_softc *sc = &a80_ufs_sc;
++
++	sc->sc_regs = ml_io_map(A80_UFS_BASE, A80_UFS_SIZE);
++	if (!sc->sc_regs) {
++		printf("A80 UFS: failed to map registers at 0x%x\n", A80_UFS_BASE);
++		return ENXIO;
++	}
++
++	sc->sc_ice_regs = ml_io_map(A80_UFS_ICE_BASE, A80_UFS_ICE_SIZE);
++	if (!sc->sc_ice_regs) {
++		printf("A80 UFS: failed to map ICE registers at 0x%x\n", A80_UFS_ICE_BASE);
++	}
++
++	sc->sc_irq = 265; /* From DTB */
++
++	uint32_t version = a80_ufs_read(sc, UFS_REG_VERSION);
++	uint32_t caps = a80_ufs_read(sc, UFS_REG_CONTROLLER_CAPABILITIES);
++	uint32_t hba_caps = a80_ufs_read(sc, UFS_REG_HBA_CAPABILITIES);
++
++	printf("A80 UFS: version=0x%x caps=0x%x hba_caps=0x%x\n", version, caps, hba_caps);
++
++	/* Check if controller is already enabled by ABL */
++	uint32_t ctrl_status = a80_ufs_read(sc, UFS_REG_CONTROLLER_STATUS);
++	if (!(ctrl_status & UFS_CTRL_ENABLE)) {
++		/* Enable controller */
++		a80_ufs_write(sc, UFS_REG_CONTROLLER_ENABLE, UFS_CTRL_ENABLE);
++		/* Wait for enable */
++		for (int i = 0; i < 1000; i++) {
++			if (a80_ufs_read(sc, UFS_REG_CONTROLLER_STATUS) & UFS_CTRL_ENABLE)
++				break;
++			delay(1000);
++		}
++		if (!(a80_ufs_read(sc, UFS_REG_CONTROLLER_STATUS) & UFS_CTRL_ENABLE)) {
++			printf("A80 UFS: controller enable timeout\n");
++			return ETIMEDOUT;
++		}
++	}
++
++	/* Enable interrupts */
++	a80_ufs_write(sc, UFS_REG_INTERRUPT_ENABLE, UFS_INTR_UTS | UFS_INTR_UTM | UFS_INTR_UCCS);
++
++	/* Configure QoS, clocks, etc. via Qualcomm extensions */
++	/* Clock control - enable all clocks */
++	a80_ufs_qcom_write(sc, UFS_QCOM_CLK_CTRL, 0xFFFFFFFF);
++	delay(10000);
++
++	/* Reset sequence if needed */
++	/* a80_ufs_qcom_write(sc, UFS_QCOM_RST_CTRL, 0x1); */
++	/* delay(10000); */
++	/* a80_ufs_qcom_write(sc, UFS_QCOM_RST_CTRL, 0x0); */
++
++	/* Initialize UTP transfer request lists, task request lists, etc. */
++	/* This is a minimal bring-up; full implementation would set up:
++	 * - UTP Transfer Request List (UTRL)
++	 * - UTP Task Request List (UTRL)
++	 * - Device Queue
++	 * - DMA descriptors
++	 * - Interrupt handling
++	 */
++
++	/* Probe device */
++	/* For now, just report success */
++	printf("A80 UFS: initialized (minimal)\n");
++	
++	return 0;
++}
++
++/* Block device interface */
++#if 0
++static int
++a80_ufs_strategy(struct buf *bp)
++{
++	/* Submit UTP transfer request */
++	return 0;
++}
++
++static int
++a80_ufs_open(dev_t dev, int flags, int fmt, struct proc *p)
++{
++	return 0;
++}
++
++static int
++a80_ufs_close(dev_t dev, int flags, int fmt, struct proc *p)
++{
++	return 0;
++}
++#endif
++
++#endif /* ARM64_BOARD_CONFIG_A80 */
+diff --git a/bsd/conf/files.arm64 b/bsd/conf/files.arm64
+index xxxxxxx..a80ufsconf 100644
+--- a/bsd/conf/files.arm64
++++ b/bsd/conf/files.arm64
+@@ -10,6 +10,7 @@
+ bsd/dev/sweet_keys.c			optional iokitcpp
+ bsd/dev/sweet_touch.c			optional iokitcpp
++bsd/dev/a80_ufs.c			optional iokitcpp
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard

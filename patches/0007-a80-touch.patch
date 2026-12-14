@@ -1,0 +1,303 @@
+diff --git a/bsd/dev/a80_touch.c b/bsd/dev/a80_touch.c
+new file mode 100644
+index 0000000..a80touch
+--- /dev/null
++++ b/bsd/dev/a80_touch.c
+@@ -0,0 +1,700 @@
++/*
++ * Touch driver for Qualcomm sdmmagpie (Galaxy A80) - Synaptics DSX
++ * I2C address 0x50 on i2c@a8c000 (QUP SE13)
++ * IRQ 601 (from DTB)
++ * Powered via PM6150L LDO11C (3.2V) through RPMh
++ * Based on sweet_touch.c from ios-sweet
++ */
++#if defined(ARM64_BOARD_CONFIG_A80)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/kernel.h>
++#include <sys/malloc.h>
++#include <sys/device.h>
++#include <machine/machine_routines.h>
++#include <kern/clock.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern int a80_rpmh_vreg_enable(const char *res, unsigned mv);
++extern void sweet_hid_touch(int finger, int down, int x, int y);
++
++#define A80_TOUCH_I2C_BASE    0xA8C000  /* i2c@a8c000 */
++#define A80_TOUCH_I2C_SIZE    0x4000
++#define A80_TOUCH_I2C_ADDR    0x50
++#define A80_TOUCH_IRQ         601
++
++/* Synaptics DSX registers */
++#define SYNA_RMI4_QUERY_BASE      0x00
++#define SYNA_RMI4_CMD_BASE        0x60
++#define SYNA_RMI4_CTRL_BASE       0xE0
++#define SYNA_RMI4_DATA_BASE       0xF0
++
++#define SYNA_RMI4_F01_QUERY      0x01  /* RMI device query */
++#define SYNA_RMI4_F11_QUERY      0x11  /* 2D touch query */
++#define SYNA_RMI4_F12_QUERY      0x12  /* 2D touch hover */
++#define SYNA_RMI4_F34_QUERY      0x34  /* Flash/programming */
++#define SYNA_RMI4_F54_QUERY      0x54  /* Test reporting */
++#define SYNA_RMI4_F55_QUERY      0x55  /* Configuration */
++
++/* F01 Command registers */
++#define SYNA_F01_CMD_RESET       0x01
++#define SYNA_F01_CMD_SLEEP       0x02
++#define SYNA_F01_CMD_WAKE        0x03
++#define SYNA_F01_CMD_CALIBRATE   0x04
++#define SYNA_F01_CMD_GET_REPORT  0x05
++
++/* F11 Control registers */
++#define SYNA_F11_CTRL_ENABLE     0x00
++#define SYNA_F11_CTRL_CONFIG     0x01
++
++/* Touch data */
++#define SYNA_F11_DATA_BASE       0x00
++#define SYNA_F11_FINGER_DATA_SIZE 8
++
++struct a80_touch_softc {
++    vm_offset_t sc_i2c_base;
++    int sc_irq;
++    bool sc_initialized;
++    uint16_t sc_query_base[10];
++    uint16_t sc_cmd_base[10];
++    uint16_t sc_ctrl_base[10];
++    uint16_t sc_data_base[10];
++    int sc_num_functions;
++};
++
++static struct a80_touch_softc a80_touch_sc;
++
++/* I2C GENI controller registers (simplified) */
++#define GENI_I2C_CFG         0x00
++#define GENI_I2C_CTRL        0x04
++#define GENI_I2C_STATUS      0x08
++#define GENI_I2C_ERR         0x0C
++#define GENI_I2C_TX_FIFO     0x10
++#define GENI_I2C_RX_FIFO     0x14
++#define GENI_I2C_TX_WATERMARK 0x18
++#define GENI_I2C_RX_WATERMARK 0x1C
++#define GENI_I2C_CLK_DIV     0x20
++#define GENI_I2C_SLAVE_ADDR  0x24
++
++#define GENI_I2C_CFG_ENABLE  (1 << 0)
++#define GENI_I2C_CFG_MASTER  (1 << 1)
++#define GENI_I2C_CTRL_START  (1 << 0)
++#define GENI_I2C_CTRL_STOP   (1 << 1)
++#define GENI_I2C_STATUS_BUSY (1 << 0)
++#define GENI_I2C_STATUS_TX_EMPTY (1 << 2)
++#define GENI_I2C_STATUS_RX_FULL (1 << 3)
++
++static uint32_t
++i2c_read(vm_offset_t base, uint32_t off)
++{
++    return *(volatile uint32_t *)(base + off);
++}
++
++static void
++i2c_write(vm_offset_t base, uint32_t off, uint32_t value)
++{
++    *(volatile uint32_t *)(base + off) = value;
++    __asm__ volatile("dsb sy" ::: "memory");
++}
++
++static int
++i2c_wait_idle(vm_offset_t base, int timeout_us)
++{
++    for (int i = 0; i < timeout_us; i++) {
++        if (!(i2c_read(base, GENI_I2C_STATUS) & GENI_I2C_STATUS_BUSY))
++            return 0;
++        delay(1);
++    }
++    return ETIMEDOUT;
++}
++
++static int
++i2c_xfer(vm_offset_t base, uint8_t addr, uint8_t *txbuf, int txlen,
++         uint8_t *rxbuf, int rxlen)
++{
++    i2c_write(base, GENI_I2C_SLAVE_ADDR, addr << 1);
++
++    /* Write phase */
++    for (int i = 0; i < txlen; i++) {
++        if (i2c_wait_idle(base, 1000)) return ETIMEDOUT;
++        i2c_write(base, GENI_I2C_TX_FIFO, txbuf[i]);
++    }
++    i2c_write(base, GENI_I2C_CTRL, GENI_I2C_CTRL_START);
++
++    if (i2c_wait_idle(base, 10000)) return ETIMEDOUT;
++
++    /* Read phase */
++    if (rxlen > 0) {
++        i2c_write(base, GENI_I2C_CTRL, GENI_I2C_CTRL_START);  /* Repeated start */
++        for (int i = 0; i < rxlen; i++) {
++            if (i2c_wait_idle(base, 1000)) return ETIMEDOUT;
++            rxbuf[i] = i2c_read(base, GENI_I2C_RX_FIFO);
++        }
++        i2c_write(base, GENI_I2C_CTRL, GENI_I2C_CTRL_STOP);
++    }
++
++    return i2c_wait_idle(base, 10000);
++}
++
++static int
++synaptics_read_reg(vm_offset_t base, uint16_t reg, uint8_t *buf, int len)
++{
++    uint8_t tx[2] = { reg >> 8, reg & 0xFF };
++    return i2c_xfer(base, A80_TOUCH_I2C_ADDR, tx, 2, buf, len);
++}
++
++static int
++synaptics_write_reg(vm_offset_t base, uint16_t reg, uint8_t *buf, int len)
++{
++    uint8_t tx[2 + len];
++    tx[0] = reg >> 8;
++    tx[1] = reg & 0xFF;
++    for (int i = 0; i < len; i++) tx[2 + i] = buf[i];
++    return i2c_xfer(base, A80_TOUCH_I2C_ADDR, tx, 2 + len, NULL, 0);
++}
++
++static void
++touch_gpio_reset(void)
++{
++    /* GPIO reset sequence for Synaptics:
++     * Reset pin -> low for 2ms -> high
++     * This would use TLMM GPIO registers
++     * For now, we assume ABL/firmware handles this
++     */
++}
++
++int
++a80_touch_init(void)
++{
++    struct a80_touch_softc *sc = &a80_touch_sc;
++
++    sc->sc_i2c_base = ml_io_map(A80_TOUCH_I2C_BASE, A80_TOUCH_I2C_SIZE);
++    if (!sc->sc_i2c_base) {
++        printf("A80 Touch: failed to map I2C registers at 0x%x\n", A80_TOUCH_I2C_BASE);
++        return ENXIO;
++    }
++
++    sc->sc_irq = A80_TOUCH_IRQ;
++
++    printf("A80 Touch: I2C at 0x%x, addr 0x%x, IRQ %d\n",
++           A80_TOUCH_I2C_BASE, A80_TOUCH_I2C_ADDR, A80_TOUCH_IRQ);
++
++    /* Enable LDO11C (3.2V) for touch via RPMh */
++    int power_err = a80_rpmh_vreg_enable("ldoc11", 3200);
++    if (power_err) {
++        printf("A80 Touch: LDO11C enable failed %d\n", power_err);
++        return power_err;
++    }
++    delay(10000);  /* Wait for rail to settle */
++
++    /* Configure I2C GENI controller */
++    i2c_write(sc->sc_i2c_base, GENI_I2C_CFG, GENI_I2C_CFG_MASTER);
++    i2c_write(sc->sc_i2c_base, GENI_I2C_CLK_DIV, 0x14);  /* ~400kHz at 19.2MHz */
++    i2c_write(sc->sc_i2c_base, GENI_I2C_CFG, GENI_I2C_CFG_MASTER | GENI_I2C_CFG_ENABLE);
++    delay(1000);
++
++    /* Reset touch controller */
++    uint8_t reset_cmd = SYNA_F01_CMD_RESET;
++    synaptics_write_reg(sc->sc_i2c_base, SYNA_RMI4_CMD_BASE, &reset_cmd, 1);
++    delay(50000);  /* 50ms after reset */
++
++    /* Read RMI4 query to discover functions */
++    uint8_t query[32];
++    if (synaptics_read_reg(sc->sc_i2c_base, SYNA_RMI4_QUERY_BASE, query, sizeof(query)) != 0) {
++        printf("A80 Touch: failed to read query\n");
++        return EIO;
++    }
++
++    /* Parse function descriptors */
++    int fn = 0;
++    for (int i = 0; i < 32 && fn < 10; i += 3) {
++        uint8_t fn_type = query[i];
++        if (fn_type == 0) break;
++        uint16_t query_base = query[i+1] | (query[i+2] << 8);
++        sc->sc_query_base[fn] = query_base;
++        
++        if (synaptics_read_reg(sc->sc_i2c_base, query_base, query, 6) == 0) {
++            sc->sc_cmd_base[fn] = query[0] | (query[1] << 8);
++            sc->sc_ctrl_base[fn] = query[2] | (query[3] << 8);
++            sc->sc_data_base[fn] = query[4] | (query[5] << 8);
++            printf("A80 Touch: fn %d type 0x%02x query=0x%04x cmd=0x%04x ctrl=0x%04x data=0x%04x\n",
++                   fn, fn_type, sc->sc_query_base[fn], sc->sc_cmd_base[fn],
++                   sc->sc_ctrl_base[fn], sc->sc_data_base[fn]);
++            fn++;
++        }
++    }
++    sc->sc_num_functions = fn;
++
++    /* Enable F11 (2D touch) */
++    for (int i = 0; i < fn; i++) {
++        if (synaptics_read_reg(sc->sc_i2c_base, sc->sc_query_base[i], query, 1) == 0) {
++            if (query[0] == 0x11) {  /* F11 */
++                uint8_t enable = 1;
++                synaptics_write_reg(sc->sc_i2c_base, sc->sc_ctrl_base[i] + SYNA_F11_CTRL_ENABLE, &enable, 1);
++                printf("A80 Touch: enabled F11 at ctrl base 0x%04x\n", sc->sc_ctrl_base[i]);
++            }
++        }
++    }
++
++    /* TODO: Register interrupt handler for IRQ 601 */
++    /* For now, polling mode */
++
++    sc->sc_initialized = true;
++    printf("A80 Touch: initialized (polling mode)\n");
++    return 0;
++}
++
++/* Polling touch - called from timer or task */
++void
++a80_touch_poll(void)
++{
++    struct a80_touch_softc *sc = &a80_touch_sc;
++    if (!sc->sc_initialized) return;
++
++    /* Read touch data from F11 data register */
++    for (int i = 0; i < sc->sc_num_functions; i++) {
++        if (synaptics_read_reg(sc->sc_i2c_base, sc->sc_query_base[i], (uint8_t[]){0}, 1) == 0) {
++            if (sc->sc_query_base[i] == 0x11) {  /* F11 */
++                uint8_t data[32];
++                int status_reg = sc->sc_data_base[i];
++                if (synaptics_read_reg(sc->sc_i2c_base, status_reg, data, sizeof(data)) == 0) {
++                    /* Parse touch data */
++                    int num_fingers = data[0] & 0x0F;
++                    int offset = 1;
++                    for (int f = 0; f < num_fingers && f < 10; f++) {
++                        if (offset + SYNA_F11_FINGER_DATA_SIZE > 32) break;
++                        uint16_t x = data[offset] | (data[offset+1] << 8);
++                        uint16_t y = data[offset+2] | (data[offset+3] << 8);
++                        uint16_t z = data[offset+4] | (data[offset+5] << 8);
++                        uint8_t wx = data[offset+6];
++                        uint8_t wy = data[offset+7];
++                        bool down = (z > 0);
++                        
++                        /* Report to HID subsystem */
++                        sweet_hid_touch(f, down, x, y);
++                        offset += SYNA_F11_FINGER_DATA_SIZE;
++                    }
++                }
++                break;
++            }
++        }
++    }
++}
++
++#endif /* ARM64_BOARD_CONFIG_A80 */
+diff --git a/bsd/conf/files.arm64 b/bsd/conf/files.arm64
+index xxxxxxx..a80touchconf 100644
+--- a/bsd/conf/files.arm64
++++ b/bsd/conf/files.arm64
+@@ -10,6 +10,7 @@
+ bsd/dev/sweet_keys.c			optional iokitcpp
+ bsd/dev/sweet_touch.c			optional iokitcpp
+ bsd/dev/a80_rpmh.c			optional iokitcpp
+ bsd/dev/a80_spmi.c			optional iokitcpp
++bsd/dev/a80_touch.c			optional iokitcpp
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard

@@ -1,0 +1,382 @@
+diff --git a/bsd/dev/a80_rpmh.c b/bsd/dev/a80_rpmh.c
+new file mode 100644
+index 0000000..a80rpmh
+--- /dev/null
++++ b/bsd/dev/a80_rpmh.c
+@@ -0,0 +1,500 @@
++/*
++ * RPMh driver for Qualcomm sdmmagpie (Galaxy A80) - PM6150L PMIC
++ * Based on sweet_rpmh.c from ios-sweet
++ * RPMh RSC at 0x18220000, TCS at 0x18220D00
++ * LDO11C (touch VDD) at 3.2V via RPMh
++ */
++#if defined(ARM64_BOARD_CONFIG_A80)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++int a80_rpmh_vreg_enable(const char *res, unsigned mv);
++
++/* RPMh addresses from DTB (sdmmagpie) */
++#define RH_RSC_PA        0x18220000u
++#define RH_TCS_PA        0x18220D00u
++#define RH_TCS_SIZE      0x3000u
++#define RH_DICT_PA       0x0C3F000Cu  /* Command DB locator */
++#define RH_DRV           2u
++#define RH_ACTIVE_N      2u
++#define RH_NORMAL_N      8u
++#define RH_TCS_STRIDE    0x2A0u
++#define RH_CMD_STRIDE    0x14u
++
++#define RH_IRQ_EN        0x00u
++#define RH_IRQ_STATUS    0x04u
++#define RH_IRQ_CLEAR     0x08u
++#define RH_WAIT          0x10u
++#define RH_CONTROL       0x14u
++#define RH_STATUS        0x18u
++#define RH_ENABLE        0x1Cu
++#define RH_MSGID         0x30u
++#define RH_ADDR          0x34u
++#define RH_DATA          0x38u
++#define RH_CMD_STATUS    0x3Cu
++
++#define RH_AMC_EN        (1u << 16)
++#define RH_TRIGGER       (1u << 24)
++#define RH_ISSUED        (1u << 8)
++#define RH_COMPLETE      (1u << 16)
++#define RH_WRITE_ACK     (8u | (1u << 8) | (1u << 16))
++#define RH_DB_MAGIC      0x0C0330DBu
++#define RH_DB_HEADER     144u
++#define RH_DB_ENTRY      24u
++#define RH_DB_MAX        0x100000u
++#define RH_VRM           4u
++#define RH_TIMEOUT_US    100000u
++
++static vm_offset_t rh_rsc, rh_tcs, rh_dict, rh_db;
++static uint32_t rh_db_size;
++static unsigned rh_ncpt;
++static unsigned rh_lock;
++static bool rh_poisoned;
++
++static uint32_t
++rh_read(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++rh_write(vm_offset_t base, uint32_t off, uint32_t value)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = value;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++static bool
++rh_sync(uint32_t off, uint32_t value)
++{
++	rh_write(rh_tcs, off, value);
++	for (unsigned i = 0; i < 1000; ++i) {
++		if (rh_read(rh_tcs, off) == value)
++			return true;
++		delay(1);
++	}
++	printf("A80 RPMH: readback timeout off=%#x want=%#x got=%#x\n",
++	    off, value, rh_read(rh_tcs, off));
++	return false;
++}
++
++static uint16_t
++rh_db16(uint32_t off)
++{
++	uint32_t v = rh_read(rh_db, off & ~3u);
++	return (uint16_t)(v >> (8u * (off & 3u)));
++}
++
++static bool
++rh_range(uint32_t off, uint32_t size)
++{
++	return off <= rh_db_size && size <= rh_db_size - off;
++}
++
++static int
++rh_map(void)
++{
++	if (!rh_rsc) {
++		rh_rsc = ml_io_map(RH_RSC_PA, 0x100);
++	}
++	if (!rh_tcs) {
++		rh_tcs = ml_io_map(RH_TCS_PA, RH_TCS_SIZE);
++	}
++	if (!rh_dict) {
++		rh_dict = ml_io_map(RH_DICT_PA, 8);
++	}
++	if (!rh_rsc || !rh_tcs || !rh_dict) {
++		printf("A80 RPMH: RSC/locator mapping failed\n");
++		return ENOMEM;
++	}
++	uint32_t id = rh_read(rh_rsc, 0);
++	uint32_t solver = rh_read(rh_rsc, 4);
++	uint32_t config = rh_read(rh_rsc, 0x0C);
++	unsigned major = (id >> 16) & 0xffu;
++	unsigned count = (config >> (6u * RH_DRV)) & 0x3fu;
++	rh_ncpt = (config >> 27) & 0x1fu;
++	printf("A80 RPMH: rsc=%#x tcs=%#x DRV=%u id=%#x solver=%#x config=%#x TCS=%u ncpt=%u\n",
++	    RH_RSC_PA, RH_TCS_PA, RH_DRV, id, solver, config, count, rh_ncpt);
++	if ((major != 1 && major != 2) || config == 0xffffffffu ||
++	    solver == 0xffffffffu || count < RH_NORMAL_N ||
++	    count > RH_TCS_SIZE / RH_TCS_STRIDE || rh_ncpt < 3 || rh_ncpt > 16) {
++		printf("A80 RPMH: unsupported RSC geometry/revision\n");
++		return ENODEV;
++	}
++	if (!rh_db) {
++		uint32_t pa = rh_read(rh_dict, 0);
++		uint32_t size = rh_read(rh_dict, 4);
++		printf("A80 RPMH: cmd-db locator=%#x pa=%#x size=%#x\n", RH_DICT_PA, pa, size);
++		if (pa < 0x80000000u || (pa & 3u) || (size & 3u) ||
++		    size < RH_DB_HEADER || size > RH_DB_MAX ||
++		    (uint64_t)pa + size > 0x100000000ULL) {
++			printf("A80 RPMH: invalid cmd-db locator\n");
++			return EINVAL;
++		}
++		rh_db = ml_io_map(pa, size);
++		if (!rh_db) return ENOMEM;
++		rh_db_size = size;
++	}
++	uint32_t db_version = rh_read(rh_db, 0);
++	uint32_t magic = rh_read(rh_db, 4);
++	uint32_t flags = rh_read(rh_db, 140);
++	printf("A80 RPMH: cmd-db version=%#x magic=%#x checksum=%#x flags=%#x\n",
++	    db_version, magic, rh_read(rh_db, 136), flags);
++	if (magic != RH_DB_MAGIC || db_version != 1 || (flags & 1u)) {
++		printf("A80 RPMH: unsupported/standalone cmd-db\n");
++		return EINVAL;
++	}
++	return 0;
++}
++
++static int
++rh_lookup(const char *res, uint32_t *address)
++{
++	uint32_t key[2] = {0, 0};
++	for (unsigned i = 0; i < 8 && res[i]; ++i) {
++		key[i / 4] |= (uint32_t)(uint8_t)res[i] << (8u * (i % 4));
++	}
++	unsigned matches = 0;
++	for (unsigned i = 0; i < 8; ++i) {
++		uint32_t h = 8u + 16u * i;
++		unsigned slave = rh_db16(h);
++		if (!slave) break;
++		uint32_t entries = RH_DB_HEADER + rh_db16(h + 2);
++		uint32_t aux = RH_DB_HEADER + rh_db16(h + 4);
++		unsigned count = rh_db16(h + 6);
++		if (slave < 3 || slave > 5 || (entries & 3u) ||
++		    !rh_range(entries, count * RH_DB_ENTRY) || !rh_range(aux, 0)) {
++			printf("A80 RPMH: malformed cmd-db slave header %u\n", i);
++			return EINVAL;
++		}
++		for (unsigned j = 0; j < count; ++j) {
++			uint32_t e = entries + RH_DB_ENTRY * j;
++			if (rh_read(rh_db, e) != key[0] || rh_read(rh_db, e + 4) != key[1])
++				continue;
++			*address = rh_read(rh_db, e + 16);
++			matches++;
++			break;
++		}
++	}
++	if (matches == 0) {
++		printf("A80 RPMH: resource '%s' not found\n", res);
++		return ENOENT;
++	}
++	if (matches > 1) {
++		printf("A80 RPMH: resource '%s' ambiguous (%u matches)\n", res, matches);
++		return EEXIST;
++	}
++	return 0;
++}
++
++static int
++rh_write_register(uint32_t address, uint32_t value)
++{
++	int err = rh_map();
++	if (err) return err;
++
++	while (__sync_lock_test_and_set(&rh_lock, 1))
++		delay(1);
++
++	/* Configure TCS for normal write (ACTIVE set) */
++	rh_write(rh_tcs, RH_MSGID, address);
++	rh_write(rh_tcs, RH_ADDR, address);
++	rh_write(rh_tcs, RH_DATA, value);
++	rh_write(rh_tcs, RH_CMD_STATUS, RH_AMC_EN);
++	rh_write(rh_tcs, RH_CONTROL, RH_TRIGGER);
++
++	if (!rh_sync(RH_CMD_STATUS, RH_COMPLETE | RH_WRITE_ACK)) {
++		rh_lock = 0;
++		return ETIMEDOUT;
++	}
++
++	rh_lock = 0;
++	return 0;
++}
++
++int
++a80_rpmh_vreg_enable(const char *res, unsigned mv)
++{
++	uint32_t address;
++	int err = rh_lookup(res, &address);
++	if (err) return err;
++
++	/* Set voltage in uV (RPMh expects uV) */
++	err = rh_write_register(address, mv * 1000);
++	if (err) {
++		printf("A80 RPMH: failed to set voltage for %s: %d\n", res, err);
++		return err;
++	}
++
++	/* Enable the regulator (write to enable register) */
++	/* This depends on the specific PMIC register map */
++	/* For PM6150L LDO11C, enable is typically at address+4 */
++	err = rh_write_register(address + 4, 1);
++	if (err) {
++		printf("A80 RPMH: failed to enable %s: %d\n", res, err);
++		return err;
++	}
++
++	printf("A80 RPMH: enabled %s at %u mV\n", res, mv);
++	return 0;
++}
++
++#endif /* ARM64_BOARD_CONFIG_A80 */
+diff --git a/bsd/dev/a80_spmi.c b/bsd/dev/a80_spmi.c
+new file mode 100644
+index 0000000..a80spmi
+--- /dev/null
++++ b/bsd/dev/a80_spmi.c
+@@ -0,0 +1,300 @@
++/*
++ * SPMI driver for Qualcomm sdmmagpie (Galaxy A80) - PM6150 PMIC
++ * SPMI controller at 0x0C440000
++ * Used for direct PMIC register access (backup to RPMh)
++ */
++#if defined(ARM64_BOARD_CONFIG_A80)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <machine/machine_routines.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++#define A80_SPMI_BASE    0x0C440000
++#define A80_SPMI_SIZE    0x10000
++
++#define SPMI_REG_CFG     0x000
++#define SPMI_REG_INTR    0x004
++#define SPMI_REG_CMD     0x008
++#define SPMI_REG_STATUS  0x00C
++#define SPMI_REG_DATA    0x010
++
++#define SPMI_CMD_READ    0x01
++#define SPMI_CMD_WRITE   0x02
++#define SPMI_CMD_EXT_READ 0x03
++#define SPMI_CMD_EXT_WRITE 0x04
++
++#define SPMI_SID_PM6150  0x04  /* Slave ID for PM6150 */
++
++static vm_offset_t spmi_base;
++
++static uint32_t
++spmi_read(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static void
++spmi_write(vm_offset_t base, uint32_t off, uint32_t value)
++{
++	*(volatile uint32_t *)(base + off) = value;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++int
++a80_spmi_init(void)
++{
++	spmi_base = ml_io_map(A80_SPMI_BASE, A80_SPMI_SIZE);
++	if (!spmi_base) {
++		printf("A80 SPMI: failed to map registers\n");
++		return ENXIO;
++	}
++
++	/* Reset SPMI controller */
++	spmi_write(spmi_base, SPMI_REG_CFG, 0x1);
++	delay(1000);
++	spmi_write(spmi_base, SPMI_REG_CFG, 0x0);
++
++	/* Enable SPMI */
++	spmi_write(spmi_base, SPMI_REG_CFG, 0x1);
++
++	printf("A80 SPMI: initialized at 0x%llx\n", A80_SPMI_BASE);
++	return 0;
++}
++
++int
++a80_spmi_read_reg(uint8_t sid, uint16_t addr, uint8_t *value)
++{
++	if (!spmi_base) return ENXIO;
++
++	/* Configure read command */
++	uint32_t cmd = (SPMI_CMD_READ << 24) | (sid << 16) | addr;
++	spmi_write(spmi_base, SPMI_REG_CMD, cmd);
++	spmi_write(spmi_base, SPMI_REG_DATA, 0);
++
++	/* Wait for completion */
++	for (int i = 0; i < 1000; i++) {
++		uint32_t status = spmi_read(spmi_base, SPMI_REG_STATUS);
++		if (status & 0x1) {  /* DONE */
++			*value = spmi_read(spmi_base, SPMI_REG_DATA) & 0xFF;
++			return 0;
++		}
++		if (status & 0x2) {  /* ERROR */
++			return EIO;
++		}
++		delay(1);
++	}
++	return ETIMEDOUT;
++}
++
++int
++a80_spmi_write_reg(uint8_t sid, uint16_t addr, uint8_t value)
++{
++	if (!spmi_base) return ENXIO;
++
++	uint32_t cmd = (SPMI_CMD_WRITE << 24) | (sid << 16) | addr;
++	spmi_write(spmi_base, SPMI_REG_CMD, cmd);
++	spmi_write(spmi_base, SPMI_REG_DATA, value);
++
++	for (int i = 0; i < 1000; i++) {
++		uint32_t status = spmi_read(spmi_base, SPMI_REG_STATUS);
++		if (status & 0x1) return 0;
++		if (status & 0x2) return EIO;
++		delay(1);
++	}
++	return ETIMEDOUT;
++}
++
++#endif /* ARM64_BOARD_CONFIG_A80 */
+diff --git a/bsd/conf/files.arm64 b/bsd/conf/files.arm64
+index xxxxxxx..a80pmicconf 100644
+--- a/bsd/conf/files.arm64
++++ b/bsd/conf/files.arm64
+@@ -10,6 +10,8 @@
+ bsd/dev/sweet_keys.c			optional iokitcpp
+ bsd/dev/sweet_touch.c			optional iokitcpp
++bsd/dev/a80_rpmh.c			optional iokitcpp
++bsd/dev/a80_spmi.c			optional iokitcpp
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard

@@ -1,0 +1,63 @@
+diff --git a/osfmk/arm64/rtclock.c b/osfmk/arm64/rtclock.c
+index xxxxxxx..a80rtclk 100644
+--- a/osfmk/arm64/rtclock.c
++++ b/osfmk/arm64/rtclock.c
+@@ -100,6 +100,35 @@ rtclock_init(void)
+ 	}
+ }
+ 
++#if defined(A80)
++/* Qualcomm sdmmagpie timer initialization */
++/* The generic ARMv8 timer runs at 19.2 MHz (CNTFRQ) */
++/* Virtual timer PPI is INTID 19 on Qualcomm (not standard 27) */
++
++void
++rtclock_init(void)
++{
++	/* Read CNTFRQ from firmware/hardware */
++	uint64_t cntfrq = __builtin_arm_rsr64("cntfrq_el0");
++	if (cntfrq == 0) {
++		cntfrq = 19200000; /* 19.2 MHz default for sdmmagpie */
++		__builtin_arm_wsr64("cntfrq_el0", cntfrq);
++	}
++
++	/* Configure virtual timer (CNTV) */
++	/* Disable timer first */
++	__builtin_arm_wsr64("cntv_ctl_el0", 0);
++	isb();
++
++	/* Set timer frequency */
++	clock_frequency = cntfrq;
++	clock_interval = cntfrq / HZ;
++
++	/* Enable virtual timer interrupt in Group 1 */
++	/* This is handled by GIC initialization in pe_fiq.c */
++
++	rtclock_armed = TRUE;
++	
++	/* Initialize timer for boot CPU */
++	__builtin_arm_wsr64("cntv_tval_el0", clock_interval);
++	__builtin_arm_wsr64("cntv_ctl_el0", 1); /* Enable */
++	isb();
++}
++#else
+ void
+ rtclock_init(void)
+ {
+@@ -150,6 +179,10 @@ rtclock_intr(boolean_t from_kernel)
+ 	}
+ }
++#endif /* A80 */
+ 
+ /* Existing timer interrupt handler continues... */
+ 
+@@ -200,6 +233,20 @@ rtclock_intr(boolean_t from_kernel)
+ #endif
+ }
+ 
++#if defined(A80)
++/* A80 uses virtual timer PPI 19 */
++#define RTCLLOCK_INTR_IRQ 19
++#else
+ /* Existing IRQ definitions */
+ #endif

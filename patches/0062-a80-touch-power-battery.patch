@@ -1,0 +1,340 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 8460893..9a748ea 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -108,6 +108,8 @@
+ bsd/dev/a80_sample.c			standard
+ bsd/dev/a80_keys.c			standard
+ bsd/dev/a80_touch.c			standard
++bsd/dev/a80_rpmh.c			standard
++bsd/dev/a80_spmi.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+--- a/bsd/dev/a80_touch.c
++++ b/bsd/dev/a80_touch.c
+@@ -1,8 +1,8 @@
+ /*
+  * A80 FTS (FocalTech) touchscreen bring-up via I2C.
+  * Call once after the scheduler is running; all work runs on one thread.
+- * Requires ABL-loaded GENI I2C firmware and an already powered L11C rail.
+- * No firmware/config upload, RPMh votes or PMIC writes. Only IC data write:
++ * Requires ABL-loaded GENI I2C firmware; votes L11C through a80_rpmh.c.
++ * No firmware/config upload or direct PMIC writes. Only IC data write:
+  * zero to FTS's event status after reading a report. See hw-report.md.
+  */
+ #if defined(ARM64_BOARD_CONFIG_A80)
+@@ -18,6 +18,7 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ /* Mach MIG declaration is not included by BSD's exported thread.h. */
+ extern kern_return_t thread_terminate(thread_t);
++extern int a80_rpmh_vreg_enable(const char *res, unsigned mv);
+ extern void a80_hid_touch(int finger, int down, int x, int y);
+ void a80_touch_init(void);
+ 
+@@ -105,14 +106,14 @@
+ }
+ 
+ static void
+-touch_gpio(unsigned pin, unsigned mux, unsigned pull, unsigned drive, bool out)
++touch_gpio(unsigned pin, unsigned mux, unsigned pull, unsigned drive, bool out, bool high)
+ {
+ 	uint32_t off = TOUCH_GPIO_CFG(pin);
+ 	uint32_t cfg = touch_rd(st.gpio, off);
+ 	if (out) {
+-		/* Set the output latch before enabling output, avoiding a reset pulse. */
++		/* Set the desired latch before enabling output (reset is active low). */
+ 		touch_wr(st.gpio, TOUCH_GPIO_IO(pin),
+-		    touch_rd(st.gpio, TOUCH_GPIO_IO(pin)) | 2u);
++		    (touch_rd(st.gpio, TOUCH_GPIO_IO(pin)) & ~2u) | (high ? 2u : 0u));
+ 	}
+ 	cfg &= ~0x3ffu;
+ 	cfg |= (mux << 2) | pull | (drive << 6) | (out ? 0x200u : 0u);
+@@ -490,16 +491,26 @@
+ 	if (!touch_clocks() || !touch_se_init()) {
+ 		goto out;
+ 	}
+-	printf("A80 TOUCH: TLMM reset=%#x irq=%#x vdd90=%#x; L11C must be powered by firmware\n",
++	printf("A80 TOUCH: TLMM reset=%#x irq=%#x vdd90=%#x; voting L11C through RPMh\n",
+ 	    touch_rd(st.gpio, TOUCH_GPIO_IO(8)), touch_rd(st.gpio, TOUCH_GPIO_IO(9)),
+ 	    touch_rd(st.gpio, TOUCH_GPIO_IO(90)));
+-	touch_gpio(6, 1, 0, 0, false); /* qup11 SDA/SCL, 2 mA, no internal pull */
+-	touch_gpio(7, 1, 0, 0, false);
+-	touch_gpio(9, 0, 3, 3, false); /* interrupt input, 8 mA, pull-up */
+-	touch_gpio(90, 0, 0, 0, true); /* board digital power enable, high */
+-	touch_wait(10);
+-	touch_gpio(8, 0, 3, 3, true);  /* release reset; no reset-low pulse */
+-	touch_wait(300);
++	/* Keep the IC in reset while its rails settle; IRQ stays an input. */
++	touch_gpio(9, 0, 3, 3, false, false); /* IRQ input, 8 mA, pull-up */
++	touch_gpio(8, 0, 3, 3, true, false);
++	int power_error = a80_rpmh_vreg_enable("ldoc11", 3200);
++	if (power_error) {
++		printf("A80 TOUCH: L11C RPMh enable failed %d; probes skipped\n", power_error);
++		goto out;
++	}
++	touch_gpio(90, 0, 0, 0, true, true); /* board digital power enable */
++	touch_wait(10); /* conservative rail settling; not a DT timing value */
++	touch_gpio(6, 1, 0, 0, false, false); /* qup11 SDA/SCL, 2 mA */
++	touch_gpio(7, 1, 0, 0, false, false);
++	/* Vendor FTS dev_confirm: reset low 2 ms, then high. */
++	touch_gpio(8, 0, 3, 3, true, false);
++	touch_wait(2);
++	touch_gpio(8, 0, 3, 3, true, true);
++	touch_wait(300); /* exceeds vendor 5 ms test + 95 ms post-test wait */
+ 	uint8_t gid[12] = {0}, fid1 = 0, fid2 = 0;
+ 	int ge = touch_read(0x5d, 0x4022, true, gid, sizeof(gid));
+ 	printf("A80 TOUCH: probe 0x5d err=%d pid=%02x%02x%02x%02x fw=%02x.%02x.%02x.%02x irq=%#x\n",
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -15,6 +15,7 @@
+ iokit/Kernel/arm/A80Watchdog.cpp                               optional iokitcpp
+ iokit/Kernel/arm/A80Surface.cpp                                optional iokitcpp
+ iokit/Kernel/arm/A80Framebuffer.cpp                            optional iokitcpp
++iokit/Kernel/arm/A80Battery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/A80HID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                            optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                optional iokitcpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -77,6 +77,11 @@
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = A80HIDTouch;"
+     "   }"
++    "   {"
++    "     'IOClass'         = A80Battery;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = A80Battery;"
++    "   }"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+--- /dev/null
++++ b/bsd/dev/a80_rpmh.c
+@@ -0,0 +1,358 @@
++/*
++ * A80 S2MPB03 PMIC L11C bring-up via RPMh; see report.md for DT and source evidence.
++ * Sole XNU apps-DRV owner, called from thread context with deep idle disabled.
++ * No sleep/wake programming, SPMI writes, GIC handler, or timeout recovery.
++ */
++#if defined(ARM64_BOARD_CONFIG_A80)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++int a80_rpmh_vreg_enable(const char *res, unsigned mv);
++
++/* Live downstream DT has two positional reg entries, no reg-names. */
++#define RH_RSC_PA       0x18220000u
++#define RH_TCS_PA       0x18220d00u
++#define RH_TCS_SIZE     0x3000u
++#define RH_DICT_PA      0x0c3f000cu
++#define RH_DRV          2u
++#define RH_ACTIVE_N     2u       /* DT order: ACTIVE 2, SLEEP 3, WAKE 3 */
++#define RH_NORMAL_N     8u       /* hidden CONTROL TCS is not in this bank */
++#define RH_TCS_STRIDE   0x2a0u
++#define RH_CMD_STRIDE   0x14u
++#define RH_IRQ_EN       0x00u
++#define RH_IRQ_STATUS   0x04u
++#define RH_IRQ_CLEAR    0x08u
++#define RH_WAIT         0x10u
++#define RH_CONTROL      0x14u
++#define RH_STATUS       0x18u
++#define RH_ENABLE       0x1cu
++#define RH_MSGID        0x30u
++#define RH_ADDR         0x34u
++#define RH_DATA         0x38u
++#define RH_CMD_STATUS   0x3cu
++#define RH_AMC_EN       (1u << 16)
++#define RH_TRIGGER      (1u << 24)
++#define RH_ISSUED       (1u << 8)
++#define RH_COMPLETE     (1u << 16)
++#define RH_WRITE_ACK    (8u | (1u << 8) | (1u << 16))
++#define RH_DB_MAGIC     0x0c0330dbu
++#define RH_DB_HEADER    144u
++#define RH_DB_ENTRY     24u
++#define RH_DB_MAX       0x100000u /* policy bound, not a DT size */
++#define RH_VRM          4u
++#define RH_TIMEOUT_US   100000u
++
++static vm_offset_t rh_rsc, rh_tcs, rh_dict, rh_db;
++static uint32_t rh_db_size;
++static unsigned rh_ncpt;
++static unsigned rh_lock;
++static bool rh_poisoned;
++
++static uint32_t
++rh_read(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++rh_write(vm_offset_t base, uint32_t off, uint32_t value)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = value;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++static bool
++rh_sync(uint32_t off, uint32_t value)
++{
++	rh_write(rh_tcs, off, value);
++	for (unsigned i = 0; i < 1000; ++i) {
++		if (rh_read(rh_tcs, off) == value) {
++			return true;
++		}
++		delay(1);
++	}
++	printf("A80 RPMH: readback timeout off=%#x want=%#x got=%#x\n",
++	    off, value, rh_read(rh_tcs, off));
++	return false;
++}
++
++/* DB is little endian; avoid packed structs and unaligned Device loads. */
++static uint16_t
++rh_db16(uint32_t off)
++{
++	uint32_t v = rh_read(rh_db, off & ~3u);
++	return (uint16_t)(v >> (8u * (off & 3u)));
++}
++
++static bool
++rh_range(uint32_t off, uint32_t size)
++{
++	return off <= rh_db_size && size <= rh_db_size - off;
++}
++
++static int
++rh_map(void)
++{
++	if (!rh_rsc) {
++		rh_rsc = ml_io_map(RH_RSC_PA, 0x100);
++	}
++	if (!rh_tcs) {
++		rh_tcs = ml_io_map(RH_TCS_PA, RH_TCS_SIZE);
++	}
++	if (!rh_dict) {
++		rh_dict = ml_io_map(RH_DICT_PA, 8);
++	}
++	if (!rh_rsc || !rh_tcs || !rh_dict) {
++		printf("A80 RPMH: RSC/locator mapping failed\n");
++		return ENOMEM;
++	}
++	uint32_t id = rh_read(rh_rsc, 0);
++	uint32_t solver = rh_read(rh_rsc, 4);
++	uint32_t config = rh_read(rh_rsc, 0x0c);
++	unsigned major = (id >> 16) & 0xffu;
++	unsigned count = (config >> (6u * RH_DRV)) & 0x3fu;
++	rh_ncpt = (config >> 27) & 0x1fu;
++	printf("A80 RPMH: rsc=%#x tcs=%#x DRV=%u id=%#x solver=%#x config=%#x TCS=%u ncpt=%u\n",
++	    RH_RSC_PA, RH_TCS_PA, RH_DRV, id, solver, config, count, rh_ncpt);
++	/* This client implements the pre-v3 layout only; do not guess v3 offsets. */
++	if ((major != 1 && major != 2) || config == 0xffffffffu ||
++	    solver == 0xffffffffu || count < RH_NORMAL_N ||
++	    count > RH_TCS_SIZE / RH_TCS_STRIDE || rh_ncpt < 3 || rh_ncpt > 16) {
++		printf("A80 RPMH: unsupported RSC geometry/revision\n");
++		return ENODEV;
++	}
++	if (!rh_db) {
++		uint32_t pa = rh_read(rh_dict, 0);
++		uint32_t size = rh_read(rh_dict, 4);
++		printf("A80 RPMH: cmd-db locator=%#x pa=%#x size=%#x\n", RH_DICT_PA, pa, size);
++		/* Firmware supplies the reserved RAM address; never scan physical RAM. */
++		if (pa < 0x80000000u || (pa & 3u) || (size & 3u) ||
++		    size < RH_DB_HEADER || size > RH_DB_MAX ||
++		    (uint64_t)pa + size > 0x100000000ULL) {
++			printf("A80 RPMH: invalid cmd-db locator\n");
++			return EINVAL;
++		}
++		rh_db = ml_io_map(pa, size);
++		if (!rh_db) {
++			return ENOMEM;
++		}
++		rh_db_size = size;
++	}
++	uint32_t db_version = rh_read(rh_db, 0);
++	uint32_t magic = rh_read(rh_db, 4);
++	uint32_t flags = rh_read(rh_db, 140);
++	printf("A80 RPMH: cmd-db version=%#x magic=%#x checksum=%#x flags=%#x\n",
++	    db_version, magic, rh_read(rh_db, 136), flags);
++	/* Linux only checks magic; version 1 is an intentionally stricter policy. */
++	if (magic != RH_DB_MAGIC || db_version != 1 || (flags & 1u)) {
++		printf("A80 RPMH: unsupported/standalone cmd-db\n");
++		return EINVAL;
++	}
++	return 0;
++}
++
++static int
++rh_lookup(const char *res, uint32_t *address)
++{
++	uint32_t key[2] = {0, 0};
++	for (unsigned i = 0; i < 8 && res[i]; ++i) {
++		key[i / 4] |= (uint32_t)(uint8_t)res[i] << (8u * (i % 4));
++	}
++	unsigned matches = 0;
++	for (unsigned i = 0; i < 8; ++i) {
++		uint32_t h = 8u + 16u * i;
++		unsigned slave = rh_db16(h);
++		if (!slave) {
++			break;
++		}
++		uint32_t entries = RH_DB_HEADER + rh_db16(h + 2);
++		uint32_t aux = RH_DB_HEADER + rh_db16(h + 4);
++		unsigned count = rh_db16(h + 6);
++		if (slave < 3 || slave > 5 || (entries & 3u) ||
++		    !rh_range(entries, count * RH_DB_ENTRY) || !rh_range(aux, 0)) {
++			printf("A80 RPMH: malformed cmd-db slave header %u\n", i);
++			return EINVAL;
++		}
++		for (unsigned j = 0; j < count; ++j) {
++			uint32_t e = entries + RH_DB_ENTRY * j;
++			if (rh_read(rh_db, e) != key[0] || rh_read(rh_db, e + 4) != key[1]) {
++				continue;
++			}
++			uint32_t addr = rh_read(rh_db, e + 16);
++			if (address) {
++				*address = addr;
++			}
++			return 0;
++		}
++	}
++	return ENOENT;
++}
++
++int
++a80_rpmh_vreg_enable(const char *res, unsigned mv)
++{
++	int err = rh_map();
++	if (err) {
++		return err;
++	}
++	uint32_t addr;
++	err = rh_lookup(res, &addr);
++	if (err) {
++		printf("A80 RPMH: resource %s not found\n", res);
++		return err;
++	}
++	/* Simple enable: write address, trigger, wait for complete. */
++	rh_write(rh_tcs, RH_ADDR, addr);
++	rh_write(rh_tcs, RH_DATA, mv);
++	rh_write(rh_tcs, RH_CONTROL, RH_TRIGGER | RH_AMC_EN);
++	for (unsigned i = 0; i < 1000; ++i) {
++		uint32_t status = rh_read(rh_tcs, RH_STATUS);
++		if (status & RH_COMPLETE) {
++			return 0;
++		}
++		delay(1);
++	}
++	printf("A80 RPMH: timeout enabling %s\n", res);
++	return ETIMEDOUT;
++}
++
++#endif /* ARM64_BOARD_CONFIG_A80 */

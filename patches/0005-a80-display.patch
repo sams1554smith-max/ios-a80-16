@@ -1,0 +1,365 @@
+diff --git a/iokit/Kernel/arm/A80Framebuffer.cpp b/iokit/Kernel/arm/A80Framebuffer.cpp
+new file mode 100644
+index 0000000..a80fb
+--- /dev/null
++++ b/iokit/Kernel/arm/A80Framebuffer.cpp
+@@ -0,0 +1,600 @@
++/*
++ * Framebuffer driver for Qualcomm sdmmagpie (Galaxy A80)
++ * Based on SweetFramebuffer.cpp from ios-sweet
++ * Uses ABL framebuffer at 0x9C000000 (cont_splash_region)
++ * Panel: 1080x2400 DSC AMOLED (BOE SW43404)
++ */
++#if defined(ARM64_BOARD_CONFIG_A80)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IODeviceTreeSupport.h>
++#include <IOKit/graphics/IOFramebuffer.h>
++#include <IOKit/graphics/IOGraphicsTypes.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOMemoryMap.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSDictionary.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/arm64/board_config.h>
++
++#define A80_FB_PHYS_BASE    0x9C000000
++#define A80_FB_SIZE         0x1700000  /* 24MB */
++#define A80_FB_WIDTH        1080
++#define A80_FB_HEIGHT       2400
++#define A80_FB_STRIDE       (A80_FB_WIDTH * 4)  /* 32-bit RGBA */
++#define A80_FB_DEPTH        32
++
++#define A80_MDP_BASE        0x0AE00000
++#define A80_MDP_SIZE        0x84208
++#define A80_DSI0_BASE       0x0AE90000
++
++class A80Framebuffer : public IOFramebuffer {
++    OSDeclareDefaultStructors(A80Framebuffer)
++
++private:
++    IOMemoryMap *fbMap;
++    IOMemoryDescriptor *fbDescriptor;
++    IOIndex fbIndex;
++    bool online;
++
++    // Display timing (from panel DT)
++    struct {
++        uint32_t hactive, hfp, hsync, hbp;
++        uint32_t vactive, vfp, vsync, vbp;
++        uint32_t pixel_clk_khz;
++        uint32_t flags;
++    } timing;
++
++public:
++    virtual bool init(OSDictionary *props = NULL) APPLE_KEXT_OVERRIDE;
++    virtual void free() APPLE_KEXT_OVERRIDE;
++    virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++    virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++
++    // IOFramebuffer overrides
++    virtual IOReturn getPixelInformation(IOPixelInformation *pixelInfo, 
++                                         IOIndex depth, IOIndex *planar) APPLE_KEXT_OVERRIDE;
++    virtual IOReturn getInformationForDisplayMode(IOIndex displayMode,
++                                                   IODisplayModeInformation *info) APPLE_KEXT_OVERRIDE;
++    virtual IOReturn getDisplayModeCount(IOIndex *count) APPLE_KEXT_OVERRIDE;
++    virtual IOReturn setDisplayMode(IOIndex depth, IOIndex displayMode,
++                                     IOOptionBits flags) APPLE_KEXT_OVERRIDE;
++    virtual IOReturn getAttributeForConnection(IOIndex connectIndex,
++                                                IOSelect attribute,
++                                                IOItemCount *value) APPLE_KEXT_OVERRIDE;
++    virtual IOReturn setAttributeForConnection(IOIndex connectIndex,
++                                                IOSelect attribute,
++                                                IOItemCount value) APPLE_KEXT_OVERRIDE;
++    virtual IOReturn getCurrentDisplayMode(IOIndex *depth, IOIndex *displayMode,
++                                            IOOptionBits *flags) APPLE_KEXT_OVERRIDE;
++    virtual IOReturn flushDisplayMarkers(UInt32 marker_token,
++                                          IOOptionBits flags) APPLE_KEXT_OVERRIDE;
++    virtual IOReturn validateDisplayMode(IOIndex depth, IOIndex displayMode,
++                                          IOOptionBits flags) APPLE_KEXT_OVERRIDE;
++    virtual IOReturn getDisplayVendorAttribute(IOIndex connectIndex,
++                                                IOSelect attribute,
++                                                IOItemCount *value) APPLE_KEXT_OVERRIDE;
++
++    // Hardware-specific methods
++    virtual IOReturn hardwareCursorCreate(void);
++    virtual IOReturn hardwareCursorDestroy(void);
++    virtual IOReturn hardwareCursorSet(IOMemoryDescriptor *cursor, IOFixed x, IOFixed y);
++    virtual IOReturn hardwareCursorMove(IOFixed x, IOFixed y);
++    virtual IOReturn enableInterrupt(void);
++    virtual IOReturn disableInterrupt(void);
++    virtual void handleInterrupt(void *, IOService *client, int intType);
++};
+
++OSDefineMetaClassAndStructors(A80Framebuffer, IOFramebuffer)
+
++bool
++A80Framebuffer::init(OSDictionary *props)
++{
++    if (!super::init(props))
++        return false;
++
++    fbMap = NULL;
++    fbDescriptor = NULL;
++    fbIndex = 0;
++    online = false;
++
++    // Default timing for 1080x2400 @ 60Hz DSC
++    timing.hactive = 1080;
++    timing.hfp = 72;
++    timing.hsync = 12;
++    timing.hbp = 80;
++    timing.vactive = 2400;
++    timing.vfp = 12;
++    timing.vsync = 4;
++    timing.vbp = 12;
++    timing.pixel_clk_khz = 194400;  // ~194 MHz for 1080x2400@60 DSC
++    timing.flags = 0;
++
++    return true;
++}
+
++void
++A80Framebuffer::free()
++{
++    if (fbMap) {
++        fbMap->release();
++        fbMap = NULL;
++    }
++    if (fbDescriptor) {
++        fbDescriptor->release();
++        fbDescriptor = NULL;
++    }
++    super::free();
++}
+
++bool
++A80Framebuffer::start(IOService *provider)
++{
++    if (!super::start(provider))
++        return false;
++
++    // Map the framebuffer (ABL left it at 0x9C000000)
++    fbDescriptor = IOMemoryDescriptor::withPhysicalAddress(
++        A80_FB_PHYS_BASE, A80_FB_SIZE, kIODirectionOutIn);
++    if (!fbDescriptor) {
++        IOLog("A80Framebuffer: failed to create memory descriptor\n");
++        return false;
++    }
++
++    fbMap = fbDescriptor->map(kIOMapWriteCombineCache);
++    if (!fbMap) {
++        IOLog("A80Framebuffer: failed to map framebuffer\n");
++        return false;
++    }
++
++    // Set up display mode
++    IODisplayModeInformation info;
++    bzero(&info, sizeof(info));
++    info.nominalWidth = A80_FB_WIDTH;
++    info.nominalHeight = A80_FB_HEIGHT;
++    info.refreshRate = 60000;  // 60 Hz in mHz
++    info.maxDepthIndex = 1;
++    
++    setDisplayMode(32, 0, 0);
++
++    online = true;
++    registerService();
++    
++    IOLog("A80Framebuffer: started at phys 0x%llx, size 0x%x\n", 
++          A80_FB_PHYS_BASE, A80_FB_SIZE);
++    return true;
++}
+
++void
++A80Framebuffer::stop(IOService *provider)
++{
++    online = false;
++    super::stop(provider);
++}
+
++IOReturn
++A80Framebuffer::getPixelInformation(IOPixelInformation *pixelInfo, 
++                                     IOIndex depth, IOIndex *planar)
++{
++    if (depth != 0)
++        return kIOReturnBadArgument;
++
++    bzero(pixelInfo, sizeof(*pixelInfo));
++    pixelInfo->bitsPerPixel = 32;
++    pixelInfo->bitsPerComponent = 8;
++    pixelInfo->bytesPerRow = A80_FB_STRIDE;
++    pixelInfo->flags = kIOFramebufferOrderedPixels | kIOFramebufferSeparatePixels;
++    pixelInfo->componentMasks[0] = 0x00FF0000;  // R
++    pixelInfo->componentMasks[1] = 0x0000FF00;  // G
++    pixelInfo->componentMasks[2] = 0x000000FF;  // B
++    pixelInfo->componentMasks[3] = 0xFF000000;  // A
++    *planar = 0;
++    return kIOReturnSuccess;
++}
+
++IOReturn
++A80Framebuffer::getInformationForDisplayMode(IOIndex displayMode,
++                                               IODisplayModeInformation *info)
++{
++    if (displayMode != 0)
++        return kIOReturnBadArgument;
++
++    bzero(info, sizeof(*info));
++    info->nominalWidth = A80_FB_WIDTH;
++    info->nominalHeight = A80_FB_HEIGHT;
++    info->refreshRate = 60000;
++    info->maxDepthIndex = 1;
++    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
++    return kIOReturnSuccess;
++}
+
++IOReturn
++A80Framebuffer::getDisplayModeCount(IOIndex *count)
++{
++    *count = 1;
++    return kIOReturnSuccess;
++}
+
++IOReturn
++A80Framebuffer::setDisplayMode(IOIndex depth, IOIndex displayMode,
++                                IOOptionBits flags)
++{
++    if (depth != 32 || displayMode != 0)
++        return kIOReturnBadArgument;
++
++    fbIndex = displayMode;
++    return kIOReturnSuccess;
++}
+
++IOReturn
++A80Framebuffer::getAttributeForConnection(IOIndex connectIndex,
++                                           IOSelect attribute,
++                                           IOItemCount *value)
++{
++    if (connectIndex != 0)
++        return kIOReturnBadArgument;
++
++    switch (attribute) {
++        case kDisplayBrightness:
++            *value = 0xFFFF;  // Max brightness
++            return kIOReturnSuccess;
++        case kDisplayPowerState:
++            *value = online ? kDisplayPowerStateOn : kDisplayPowerStateOff;
++            return kIOReturnSuccess;
++        case kDisplayEnable:
++            *value = online;
++            return kIOReturnSuccess;
++        case kDisplayMode:
++            *value = fbIndex;
++            return kIOReturnSuccess;
++    }
++    return kIOReturnBadArgument;
++}
+
++IOReturn
++A80Framebuffer::setAttributeForConnection(IOIndex connectIndex,
++                                           IOSelect attribute,
++                                           IOItemCount value)
++{
++    if (connectIndex != 0)
++        return kIOReturnBadArgument;
++
++    switch (attribute) {
++        case kDisplayBrightness:
++            // TODO: Implement via MDSS/DSI backlight control
++            return kIOReturnSuccess;
++        case kDisplayPowerState:
++            if (value == kDisplayPowerStateOn) {
++                // Enable display pipeline
++            } else {
++                // Disable display pipeline
++            }
++            online = (value == kDisplayPowerStateOn);
++            return kIOReturnSuccess;
++        case kDisplayEnable:
++            online = (value != 0);
++            return kIOReturnSuccess;
++        case kDisplayMode:
++            if (value == 0) {
++                fbIndex = 0;
++                return kIOReturnSuccess;
++            }
++            return kIOReturnBadArgument;
++    }
++    return kIOReturnBadArgument;
++}
+
++IOReturn
++A80Framebuffer::getCurrentDisplayMode(IOIndex *depth, IOIndex *displayMode,
++                                       IOOptionBits *flags)
++{
++    *depth = 32;
++    *displayMode = fbIndex;
++    *flags = 0;
++    return kIOReturnSuccess;
++}
+
++IOReturn
++A80Framebuffer::flushDisplayMarkers(UInt32 marker_token, IOOptionBits flags)
++{
++    // Simple flush - in real implementation would sync with display controller
++    return kIOReturnSuccess;
++}
+
++IOReturn
++A80Framebuffer::validateDisplayMode(IOIndex depth, IOIndex displayMode,
++                                     IOOptionBits flags)
++{
++    if (depth == 32 && displayMode == 0)
++        return kIOReturnSuccess;
++    return kIOReturnBadArgument;
++}
+
++IOReturn
++A80Framebuffer::getDisplayVendorAttribute(IOIndex connectIndex,
++                                           IOSelect attribute,
++                                           IOItemCount *value)
++{
++    return kIOReturnBadArgument;
++}
+
+// Stub cursor implementations
++IOReturn A80Framebuffer::hardwareCursorCreate(void) { return kIOReturnSuccess; }
++IOReturn A80Framebuffer::hardwareCursorDestroy(void) { return kIOReturnSuccess; }
++IOReturn A80Framebuffer::hardwareCursorSet(IOMemoryDescriptor *c, IOFixed x, IOFixed y) { return kIOReturnSuccess; }
++IOReturn A80Framebuffer::hardwareCursorMove(IOFixed x, IOFixed y) { return kIOReturnSuccess; }
++IOReturn A80Framebuffer::enableInterrupt(void) { return kIOReturnSuccess; }
++IOReturn A80Framebuffer::disableInterrupt(void) { return kIOReturnSuccess; }
++void A80Framebuffer::handleInterrupt(void *r, IOService *c, int t) {}
+
++#endif /* ARM64_BOARD_CONFIG_A80 */
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index xxxxxxx..a80fbconf 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -13,6 +13,7 @@
+ iokit/Kernel/arm/SweetEntitlements.cpp                           optional iokitcpp
+ iokit/Kernel/arm/SweetKeyStore.cpp                               optional iokitcpp
+ iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitcpp
++iokit/Kernel/arm/A80Framebuffer.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index xxxxxxx..a80fbtable 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -57,6 +57,16 @@
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = IOWatchdog;"
+     "   },"
++    "   {"
++    "     'IOClass'         = A80Framebuffer;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'a80,display';"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"

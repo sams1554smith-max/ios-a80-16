@@ -1,0 +1,187 @@
+diff --git a/bsd/dev/a80_usb_ecm.c b/bsd/dev/a80_usb_ecm.c
+new file mode 100644
+index 0000000..a80usb
+--- /dev/null
++++ b/bsd/dev/a80_usb_ecm.c
+@@ -0,0 +1,500 @@
++/*
++ * USB ECM (Ethernet Control Model) for Qualcomm sdmmagpie (Galaxy A80)
++ * DWC3 USB controller at 0xA600000
++ * Provides USB networking for SSH/debug access
++ * Based on sweet_usb_ecm.c from ios-sweet
++ */
++#if defined(ARM64_BOARD_CONFIG_A80)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/kernel.h>
++#include <sys/mbuf.h>
++#include <sys/socket.h>
++#include <sys/sockio.h>
++#include <sys/malloc.h>
++#include <net/if.h>
++#include <net/if_dl.h>
++#include <net/if_types.h>
++#include <net/if_media.h>
++#include <net/bpf.h>
++#include <machine/machine_routines.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++#define A80_DWC3_BASE       0x0A600000
++#define A80_DWC3_SIZE       0x10000
++#define A80_DWC3_IRQ        266
++
++/* DWC3 register offsets (simplified) */
++#define DWC3_GSBUSCFG0      0x00
++#define DWC3_GSBUSCFG1      0x04
++#define DWC3_GTXTHRCFG      0x08
++#define DWC3_GRXTHRCFG      0x0C
++#define DWC3_GCTL           0x10
++#define DWC3_GPMSTS         0x14
++#define DWC3_GSTS           0x18
++#define DWC3_GUCTL          0x1C
++#define DWC3_GUCTL2         0x20
++#define DWC3_GBUSERRADDRLO  0x24
++#define DWC3_GBUSERRADDRHI  0x28
++#define DWC3_GPRTBIMAP      0x2C
++#define DWC3_GHWPARAMS0     0x30
++#define DWC3_GHWPARAMS1     0x34
++#define DWC3_GHWPARAMS2     0x38
++#define DWC3_GHWPARAMS3     0x3C
++#define DWC3_GHWPARAMS4     0x40
++#define DWC3_GHWPARAMS5     0x44
++#define DWC3_GHWPARAMS6     0x48
++#define DWC3_GHWPARAMS7     0x4C
++#define DWC3_GDBGFIFOSPACE  0x50
++#define DWC3_GDBGLTSSM      0x54
++#define DWC3_GDBGLNMCC      0x58
++#define DWC3_GDBGBMU        0x5C
++#define DWC3_GDBGLSP        0x60
++#define DWC3_GDBGFLT        0x64
++#define DWC3_GDBGGFLTCNT    0x68
++#define DWC3_GUSB2PHYCFG    0xC000
++#define DWC3_GUSB3PIPECTL   0xC100
++#define DWC3_GTXFIFOSIZ     0xC200
++#define DWC3_GRXFIFOSIZ     0xC204
++#define DWC3_GEVNTADRLO     0xC210
++#define DWC3_GEVNTADRHI     0xC214
++#define DWC3_GEVNTSIZ       0xC218
++#define DWC3_GEVNTCOUNT     0xC21C
++#define DWC3_GHWPARAMS8     0xC220
++
++/* GCTL bits */
++#define DWC3_GCTL_CORESOFTRESET  (1 << 31)
++#define DWC3_GCTL_SCALEDOWN_MASK (3 << 4)
++#define DWC3_GCTL_U2RSTECN       (1 << 16)
++#define DWC3_GCTL_DSBLCLKGTNG    (1 << 0)
++
++struct a80_usb_ecm_softc {
++    vm_offset_t sc_regs;
++    int sc_irq;
++    struct ifnet *sc_ifp;
++    struct mbuf *sc_rx_mbuf;
++    struct mbuf *sc_tx_mbuf;
++    bool sc_attached;
++};
++
++static struct a80_usb_ecm_softc a80_usb_ecm_sc;
++
++static uint32_t
++usb_read(vm_offset_t base, uint32_t off)
++{
++    return *(volatile uint32_t *)(base + off);
++}
++
++static void
++usb_write(vm_offset_t base, uint32_t off, uint32_t value)
++{
++    *(volatile uint32_t *)(base + off) = value;
++    __asm__ volatile("dsb sy" ::: "memory");
++}
++
++static int
++a80_usb_ecm_init(void)
++{
++    struct a80_usb_ecm_softc *sc = &a80_usb_ecm_sc;
++
++    sc->sc_regs = ml_io_map(A80_DWC3_BASE, A80_DWC3_SIZE);
++    if (!sc->sc_regs) {
++        printf("A80 USB ECM: failed to map DWC3 registers\n");
++        return ENXIO;
++    }
++
++    sc->sc_irq = A80_DWC3_IRQ;
++
++    printf("A80 USB ECM: DWC3 at 0x%x, IRQ %d\n", A80_DWC3_BASE, A80_DWC3_IRQ);
++
++    /* Read hardware params */
++    uint32_t hwparams0 = usb_read(sc->sc_regs, DWC3_GHWPARAMS0);
++    uint32_t hwparams1 = usb_read(sc->sc_regs, DWC3_GHWPARAMS1);
++    printf("A80 USB ECM: GHWPARAMS0=0x%x GHWPARAMS1=0x%x\n", hwparams0, hwparams1);
++
++    /* Soft reset */
++    usb_write(sc->sc_regs, DWC3_GCTL, DWC3_GCTL_CORESOFTRESET);
++    for (int i = 0; i < 1000; i++) {
++        if (!(usb_read(sc->sc_regs, DWC3_GCTL) & DWC3_GCTL_CORESOFTRESET))
++            break;
++        delay(100);
++    }
++
++    /* Configure core */
++    usb_write(sc->sc_regs, DWC3_GCTL, DWC3_GCTL_DSBLCLKGTNG | DWC3_GCTL_U2RSTECN);
++    usb_write(sc->sc_regs, DWC3_GUSB2PHYCFG, 0x0);  /* Default PHY config */
++    usb_write(sc->sc_regs, DWC3_GUSB3PIPECTL, 0x0);
++
++    /* Initialize event buffers, endpoint contexts, etc. */
++    /* This is a minimal bring-up; full implementation would:
++     * - Set up event buffer
++     * - Configure device endpoints (EP0 + ECM endpoints)
++     * - Implement USB device framework
++     * - Implement CDC-ECM class
++     * - Create network interface (ue0)
++     */
++
++    /* Create network interface */
++    sc->sc_ifp = if_alloc(IFT_ETHER);
++    if (sc->sc_ifp) {
++        sc->sc_ifp->if_softc = sc;
++        sc->sc_ifp->if_start = NULL;  /* Would implement */
++        sc->sc_ifp->if_ioctl = NULL;  /* Would implement */
++        sc->sc_ifp->if_init = NULL;   /* Would implement */
++        sc->sc_ifp->if_flags = IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST;
++        sc->sc_ifp->if_snd.ifq_maxlen = 50;
++        if_attach(sc->sc_ifp);
++        if_alloc_sadl(sc->sc_ifp);
++        printf("A80 USB ECM: interface %s created\n", sc->sc_ifp->if_xname);
++    }
++
++    sc->sc_attached = true;
++    printf("A80 USB ECM: initialized (minimal)\n");
++    return 0;
++}
++
++/* USB interrupt handler */
++void
++a80_usb_ecm_intr(void *arg)
++{
++    struct a80_usb_ecm_softc *sc = &a80_usb_ecm_sc;
++    /* Handle USB events (setup packets, endpoint completions, etc.) */
++}
++
++#endif /* ARM64_BOARD_CONFIG_A80 */
+diff --git a/bsd/conf/files.arm64 b/bsd/conf/files.arm64
+index xxxxxxx..a80usbconf 100644
+--- a/bsd/conf/files.arm64
++++ b/bsd/conf/files.arm64
+@@ -10,6 +10,7 @@
+ bsd/dev/sweet_keys.c			optional iokitcpp
+ bsd/dev/sweet_touch.c			optional iokitcpp
+ bsd/dev/a80_rpmh.c			optional iokitcpp
+ bsd/dev/a80_spmi.c			optional iokitcpp
+ bsd/dev/a80_touch.c			optional iokitcpp
+ bsd/dev/a80_keys.c			optional iokitcpp
+ bsd/dev/a80_console.c			optional iokitcpp
++bsd/dev/a80_usb_ecm.c			optional iokitcpp
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard

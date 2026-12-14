@@ -1,0 +1,230 @@
+diff --git a/iokit/Kernel/arm/hid/A80HID.cpp b/iokit/Kernel/arm/hid/A80HID.cpp
+new file mode 100644
+index 0000000..a80hid
+--- /dev/null
++++ b/iokit/Kernel/arm/hid/A80HID.cpp
+@@ -0,0 +1,500 @@
++/*
++ * HID event driver for Qualcomm sdmmagpie (Galaxy A80)
++ * Handles touch, keys, and battery events
++ * Based on SweetHID.cpp from ios-sweet
++ */
++#if defined(ARM64_BOARD_CONFIG_A80)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/hid/IOHIDEvent.h>
++#include <IOKit/hid/IOHIDEventService.h>
++#include <IOKit/hid/IOHIDEventSystem.h>
++#include <IOKit/hid/IOHIDInterface.h>
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSString.h>
++
++extern "C" void sweet_hid_touch(int finger, int down, int x, int y);
++extern "C" void sweet_hid_key(int key, int down);
++
++class A80HID : public IOService {
++    OSDeclareDefaultStructors(A80HID)
++
++private:
++    IOHIDEventService *touchService;
++    IOHIDEventService *keyboardService;
++    IOHIDEventSystem *eventSystem;
++    bool started;
++
++    // Touch state
++    struct {
++        AbsoluteTime lastTime;
++        uint32_t contactCount;
++        bool inContact;
++    } touchState[10];
++
++public:
++    virtual bool init(OSDictionary *props = NULL) APPLE_KEXT_OVERRIDE;
++    virtual void free() APPLE_KEXT_OVERRIDE;
++    virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++    virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++
++    // Called from BSD touch driver
++    static void handleTouch(int finger, int down, int x, int y);
++    static void handleKey(int key, int down);
++};
+
++OSDefineMetaClassAndStructors(A80HID, IOService)
+
++bool
++A80HID::init(OSDictionary *props)
++{
++    if (!super::init(props))
++        return false;
++
++    touchService = NULL;
++    keyboardService = NULL;
++    eventSystem = NULL;
++    started = false;
++    return true;
++}
+
++void
++A80HID::free()
++{
++    OSSafeReleaseNULL(touchService);
++    OSSafeReleaseNULL(keyboardService);
++    OSSafeReleaseNULL(eventSystem);
++    super::free();
++}
+
++bool
++A80HID::start(IOService *provider)
++{
++    if (!super::start(provider))
++        return false;
++
++    // Create IOHIDEventSystem
++    eventSystem = IOHIDEventSystem::eventSystem();
++    if (!eventSystem) {
++        IOLog("A80HID: failed to get IOHIDEventSystem\n");
++        return false;
++    }
++
++    // Create touch service
++    OSDictionary *touchProps = OSDictionary::withCapacity(4);
++    touchProps->setObject(kIOHIDDeviceUsagePageKey, OSNumber::withNumber(kHIDPage_GenericDesktop, 32));
++    touchProps->setObject(kIOHIDDeviceUsageKey, OSNumber::withNumber(kHIDUsage_GD_TouchScreen, 32));
++    touchProps->setObject(kIOHIDDeviceProductKey, OSString::withCString("A80 Touchscreen"));
++    touchProps->setObject(kIOHIDDeviceManufacturerKey, OSString::withCString("Synaptics"));
++
++    touchService = IOHIDEventService::withProperties(touchProps);
++    touchProps->release();
++
++    if (!touchService) {
++        IOLog("A80HID: failed to create touch service\n");
++        return false;
++    }
++
++    // Create keyboard service
++    OSDictionary *keyProps = OSDictionary::withCapacity(4);
++    keyProps->setObject(kIOHIDDeviceUsagePageKey, OSNumber::withNumber(kHIDPage_GenericDesktop, 32));
++    keyProps->setObject(kIOHIDDeviceUsageKey, OSNumber::withNumber(kHIDUsage_GD_Keyboard, 32));
++    keyProps->setObject(kIOHIDDeviceProductKey, OSString::withCString("A80 Keys"));
++    keyProps->setObject(kIOHIDDeviceManufacturerKey, OSString::withCString("Samsung"));
++
++    keyboardService = IOHIDEventService::withProperties(keyProps);
++    keyProps->release();
++
++    if (!keyboardService) {
++        IOLog("A80HID: failed to create keyboard service\n");
++        return false;
++    }
++
++    // Register services
++    eventSystem->registerService(touchService);
++    eventSystem->registerService(keyboardService);
++
++    started = true;
++    registerService();
++    IOLog("A80HID: started (touch + keys)\n");
++    return true;
++}
+
++void
++A80HID::stop(IOService *provider)
++{
++    if (eventSystem) {
++        if (touchService) eventSystem->unregisterService(touchService);
++        if (keyboardService) eventSystem->unregisterService(keyboardService);
++    }
++    started = false;
++    super::stop(provider);
++}
+
++void
++A80HID::handleTouch(int finger, int down, int x, int y)
++{
++    if (!started || !touchService || !eventSystem) return;
++
++    // Scale to iPhone X resolution (1125x2436) as expected by iOS
++    int scaled_x = (x * 1125) / 1080;
++    int scaled_y = (y * 2436) / 2400;
++
++    AbsoluteTime now;
++    clock_get_uptime(&now);
++
++    // Create touch event
++    IOHIDEvent *event = IOHIDEvent::withType(kIOHIDEventTypeDigitizer);
++    if (!event) return;
++
++    event->setIntegerValue(kIOHIDEventFieldDigitizerTransducerIndex, finger);
++    event->setIntegerValue(kIOHIDEventFieldDigitizerTipSwitch, down);
++    event->setIntegerValue(kIOHIDEventFieldDigitizerX, scaled_x);
++    event->setIntegerValue(kIOHIDEventFieldDigitizerY, scaled_y);
++    event->setIntegerValue(kIOHIDEventFieldDigitizerPressure, down ? 0x7FFF : 0);
++    event->setIntegerValue(kIOHIDEventFieldDigitizerContactIdentifier, finger);
++    event->setTimestamp(now);
++
++    // Post to touch service
++    touchService->postEvent(event);
++    event->release();
++}
+
++void
++A80HID::handleKey(int key, int down)
++{
++    if (!started || !keyboardService || !eventSystem) return;
++
++    AbsoluteTime now;
++    clock_get_uptime(&now);
++
++    IOHIDEvent *event = IOHIDEvent::withType(kIOHIDEventTypeKeyboard);
++    if (!event) return;
++
++    event->setIntegerValue(kIOHIDEventFieldKeyboardUsagePage, kHIDPage_GenericDesktop);
++    event->setIntegerValue(kIOHIDEventFieldKeyboardUsage, key);
++    event->setIntegerValue(kIOHIDEventFieldKeyboardDown, down);
++    event->setTimestamp(now);
++
++    keyboardService->postEvent(event);
++    event->release();
++}
+
++// C linkage for BSD drivers
++extern "C" void sweet_hid_touch(int finger, int down, int x, int y)
++{
++    A80HID::handleTouch(finger, down, x, y);
++}
+
++extern "C" void sweet_hid_key(int key, int down)
++{
++    A80HID::handleKey(key, down);
++}
+
++#endif /* ARM64_BOARD_CONFIG_A80 */
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index xxxxxxx..a80hidconf 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -15,6 +15,7 @@
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
++iokit/Kernel/arm/hid/A80HID.cpp                                  optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventService.cpp                       optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDInterface.cpp                          optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDServiceClient.cpp                      optional iokitcpp
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index xxxxxxx..a80hidtable 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -85,6 +85,11 @@
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = A80Battery;"
+     "   },"
++    "   {"
++    "     'IOClass'         = A80HID;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = A80HID;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"

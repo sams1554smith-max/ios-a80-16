@@ -1,0 +1,117 @@
+diff --git a/bsd/dev/a80_console.c b/bsd/dev/a80_console.c
+new file mode 100644
+index 0000000..a80cons
+--- /dev/null
++++ b/bsd/dev/a80_console.c
+@@ -0,0 +1,300 @@
++/*
++ * Persistent console log for Qualcomm sdmmagpie (Galaxy A80)
++ * Log buffer at end of userdata partition (4MB)
++ * Based on sweet_console.c from ios-sweet
++ */
++#if defined(ARM64_BOARD_CONFIG_A80)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/kernel.h>
++#include <sys/conf.h>
++#include <vm/vm.h>
++#include <vm/vm_kern.h>
++#include <machine/machine_routines.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++#define A80_LOG_SIZE       (4 * 1024 * 1024)  /* 4MB */
++#define A80_LOG_MAGIC      0x4138304C  /* 'A80L' */
++
++struct a80_log_header {
++    uint32_t magic;
++    uint32_t version;
++    uint32_t size;
++    uint32_t write_offset;
++    uint64_t timestamp;
++    char reserved[48];
++};
++
++static vm_offset_t a80_log_base = 0;
++static struct a80_log_header *a80_log_header = NULL;
++static char *a80_log_buffer = NULL;
++
++int
++a80_console_log_init(void)
++{
++    /* Map the log buffer at the top of userdata (high memory) */
++    /* This would be set up by the shim and passed via boot args */
++    /* For now, allocate from kernel memory */
++    a80_log_base = (vm_offset_t)kmem_alloc(kernel_map, A80_LOG_SIZE);
++    if (!a80_log_base) {
++        printf("A80 Console: failed to allocate log buffer\n");
++        return ENOMEM;
++    }
++
++    a80_log_header = (struct a80_log_header *)a80_log_base;
++    a80_log_buffer = (char *)(a80_log_base + sizeof(struct a80_log_header));
++
++    a80_log_header->magic = A80_LOG_MAGIC;
++    a80_log_header->version = 1;
++    a80_log_header->size = A80_LOG_SIZE - sizeof(struct a80_log_header);
++    a80_log_header->write_offset = 0;
++    a80_log_header->timestamp = 0;  /* Would read from RTC */
++
++    printf("A80 Console: persistent log at 0x%llx, size %d MB\n",
++           a80_log_base, A80_LOG_SIZE / (1024*1024));
++    return 0;
++}
++
++void
++a80_console_log_write(const char *buf, int len)
++{
++    if (!a80_log_header) return;
++
++    int offset = a80_log_header->write_offset;
++    int size = a80_log_header->size;
++
++    for (int i = 0; i < len; i++) {
++        a80_log_buffer[offset] = buf[i];
++        offset = (offset + 1) % size;
++    }
++
++    a80_log_header->write_offset = offset;
++    a80_log_header->timestamp = 0;  /* Would update from timer */
++}
++
++int
++a80_console_log_read(char *buf, int max_len, int *out_len)
++{
++    if (!a80_log_header) return ENXIO;
++
++    int offset = a80_log_header->write_offset;
++    int size = a80_log_header->size;
++    int readable = size;  /* Circular buffer, all readable */
++
++    int to_read = max_len < readable ? max_len : readable;
++    int start = (offset - readable + size) % size;
++
++    for (int i = 0; i < to_read; i++) {
++        buf[i] = a80_log_buffer[(start + i) % size];
++    }
++
++    *out_len = to_read;
++    return 0;
++}
++
++#endif /* ARM64_BOARD_CONFIG_A80 */
+diff --git a/bsd/conf/files.arm64 b/bsd/conf/files.arm64
+index xxxxxxx..a80logconf 100644
+--- a/bsd/conf/files.arm64
++++ b/bsd/conf/files.arm64
+@@ -10,6 +10,7 @@
+ bsd/dev/sweet_keys.c			optional iokitcpp
+ bsd/dev/sweet_touch.c			optional iokitcpp
+ bsd/dev/a80_rpmh.c			optional iokitcpp
+ bsd/dev/a80_spmi.c			optional iokitcpp
+ bsd/dev/a80_touch.c			optional iokitcpp
+ bsd/dev/a80_keys.c			optional iokitcpp
++bsd/dev/a80_console.c			optional iokitcpp
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard

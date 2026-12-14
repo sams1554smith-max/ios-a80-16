@@ -1,0 +1,219 @@
+diff --git a/iokit/Kernel/arm/A80Battery.cpp b/iokit/Kernel/arm/A80Battery.cpp
+new file mode 100644
+index 0000000..a80bat
+--- /dev/null
++++ b/iokit/Kernel/arm/A80Battery.cpp
+@@ -0,0 +1,400 @@
++/*
++ * Battery driver for Qualcomm sdmmagpie (Galaxy A80)
++ * PM6150 PMIC fuel gauge via SPMI
++ * Based on SweetBattery.cpp from ios-sweet
++ */
++#if defined(ARM64_BOARD_CONFIG_A80)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IODeviceTreeSupport.h>
++#include <IOKit/pwr_mgt/RootDomain.h>
++#include <IOKit/pwr_mgt/IOPM.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSString.h>
++#include <libkern/c++/OSDictionary.h>
++
++extern int a80_spmi_read_reg(uint8_t sid, uint16_t addr, uint8_t *value);
++
++#define PM6150_SID         0x04
++#define PM6150_FG_BASE     0x10000  /* Fuel gauge base */
++
++class A80Battery : public IOService {
++    OSDeclareDefaultStructors(A80Battery)
++
++private:
++    int pollingIntervalMS;
++    OSNumber *currentCapacity;
++    OSNumber *maxCapacity;
++    OSNumber *voltage;
++    OSNumber *current;
++    OSNumber *temperature;
++    OSNumber *cycleCount;
++    OSString *manufacturer;
++    OSString *deviceName;
++    bool isCharging;
++    bool isPresent;
++
++public:
++    virtual bool init(OSDictionary *props = NULL) APPLE_KEXT_OVERRIDE;
++    virtual void free() APPLE_KEXT_OVERRIDE;
++    virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++    virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++    virtual IOReturn getPowerState(unsigned long powerStateFlags,
++                                   IOPMPowerFlags *powerState) APPLE_KEXT_OVERRIDE;
++    virtual IOReturn setPowerState(unsigned long powerStateOrdinal,
++                                   IOService *whatDevice) APPLE_KEXT_OVERRIDE;
++
++    // Battery info methods
++    IOReturn getBatteryInfo(OSDictionary **info);
++    IOReturn getBatteryStatus(OSDictionary **status);
++    IOReturn pollBattery();
++};
+
++OSDefineMetaClassAndStructors(A80Battery, IOService)
+
++bool
++A80Battery::init(OSDictionary *props)
++{
++    if (!super::init(props))
++        return false;
++
++    pollingIntervalMS = 30000;  // 30 seconds
++    currentCapacity = OSNumber::withNumber(0, 32);
++    maxCapacity = OSNumber::withNumber(3800, 32);  // 3800 mAh typical
++    voltage = OSNumber::withNumber(3800, 32);      // 3.8V
++    current = OSNumber::withNumber(0, 32);
++    temperature = OSNumber::withNumber(250, 32);   // 25.0 C in deciC
++    cycleCount = OSNumber::withNumber(0, 32);
++    manufacturer = OSString::withCString("Samsung");
++    deviceName = OSString::withCString("Galaxy A80 Battery");
++    isCharging = false;
++    isPresent = true;
++
++    return true;
++}
+
++void
++A80Battery::free()
++{
++    OSSafeReleaseNULL(currentCapacity);
++    OSSafeReleaseNULL(maxCapacity);
++    OSSafeReleaseNULL(voltage);
++    OSSafeReleaseNULL(current);
++    OSSafeReleaseNULL(temperature);
++    OSSafeReleaseNULL(cycleCount);
++    OSSafeReleaseNULL(manufacturer);
++    OSSafeReleaseNULL(deviceName);
++    super::free();
++}
+
++bool
++A80Battery::start(IOService *provider)
++{
++    if (!super::start(provider))
++        return false;
++
++    // Register with IOService for power management
++    PMinit();
++    provider->joinPMtree(this);
++    registerPowerDriver(this, NULL, 0);
++
++    // Start polling timer
++    // TODO: Implement IOTimerEventSource for polling
++
++    registerService();
++    IOLog("A80Battery: started (PM6150 fuel gauge via SPMI)\n");
++    return true;
++}
+
++void
++A80Battery::stop(IOService *provider)
++{
++    super::stop(provider);
++}
+
++IOReturn
++A80Battery::getPowerState(unsigned long powerStateFlags, IOPMPowerFlags *powerState)
++{
++    return IOPMNoErr;
++}
+
++IOReturn
++A80Battery::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice)
++{
++    return IOPMNoErr;
++}
+
++IOReturn
++A80Battery::getBatteryInfo(OSDictionary **info)
++{
++    OSDictionary *dict = OSDictionary::withCapacity(10);
++    dict->setObject("Manufacturer", manufacturer);
++    dict->setObject("DeviceName", deviceName);
++    dict->setObject("MaxCapacity", maxCapacity);
++    dict->setObject("DesignCapacity", maxCapacity);
++    dict->setObject("CycleCount", cycleCount);
++    dict->setObject("Voltage", voltage);
++    *info = dict;
++    return kIOReturnSuccess;
++}
+
++IOReturn
++A80Battery::getBatteryStatus(OSDictionary **status)
++{
++    pollBattery();
++
++    OSDictionary *dict = OSDictionary::withCapacity(10);
++    dict->setObject("CurrentCapacity", currentCapacity);
++    dict->setObject("Voltage", voltage);
++    dict->setObject("Current", current);
++    dict->setObject("Temperature", temperature);
++    dict->setObject("IsCharging", OSBoolean::withBoolean(isCharging));
++    dict->setObject("IsPresent", OSBoolean::withBoolean(isPresent));
++    dict->setObject("FullyCharged", OSBoolean::withBoolean(currentCapacity->unsigned32BitValue() >= maxCapacity->unsigned32BitValue()));
++    *status = dict;
++    return kIOReturnSuccess;
++}
+
++IOReturn
++A80Battery::pollBattery()
++{
++    // Read fuel gauge registers from PM6150 via SPMI
++    // This is a placeholder - real implementation would read:
++    // - Battery voltage (FG_VOLTAGE)
++    // - Battery current (FG_CURRENT)
++    // - State of charge (FG_SOC)
++    // - Temperature (FG_TEMP)
++    // - Cycle count (FG_CYCLES)
++
++    uint8_t val;
++    if (a80_spmi_read_reg(PM6150_SID, PM6150_FG_BASE + 0x00, &val) == 0) {
++        // Parse fuel gauge data
++        // For now, return simulated values
++    }
++
++    // Simulated values for bring-up
++    currentCapacity->setValue(3000);  // 3000 mAh
++    voltage->setValue(3850);           // 3.85V
++    current->setValue(isCharging ? 500 : -200);  // mA
++    temperature->setValue(280);        // 28.0 C
++
++    return kIOReturnSuccess;
++}
+
++#endif /* ARM64_BOARD_CONFIG_A80 */
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index xxxxxxx..a80batconf 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -13,6 +13,7 @@
+ iokit/Kernel/arm/SweetEntitlements.cpp                           optional iokitcpp
+ iokit/Kernel/arm/SweetKeyStore.cpp                               optional iokitcpp
+ iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitcpp
+ iokit/Kernel/arm/A80Framebuffer.cpp                              optional iokitcpp
++iokit/Kernel/arm/A80Battery.cpp                                  optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index xxxxxxx..a80battable 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -77,6 +77,11 @@
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetHIDTouch;"
+     "   },"
++    "   {"
++    "     'IOClass'         = A80Battery;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = A80Battery;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"

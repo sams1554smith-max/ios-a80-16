@@ -1,0 +1,95 @@
+diff --git a/security/mac_amfi/amfi.c b/security/mac_amfi/amfi.c
+index xxxxxxx..a80amfi 100644
+--- a/security/mac_amfi/amfi.c
++++ b/security/mac_amfi/amfi.c
+@@ -100,6 +100,15 @@
+ 	}
+ }
+ 
++#if defined(A80)
++/* Permissive AMFI for A80 bring-up */
++static int
++amfi_check_permissive(void *ctx, struct vnode *vp, struct label *vlabel,
++    int *flags)
++{
++    return 0;  /* Allow everything */
++}
++#endif
++
+ int
+ amfi_check_dyld_policy(void *ctx, struct vnode *vp, struct label *vlabel,
+     int *flags)
+@@ -150,6 +159,10 @@ amfi_check_dyld_policy(void *ctx, struct vnode *vp, struct label *vlabel,
+     return 0;
+ }
+ 
++#if defined(A80)
++    return 0;  /* Permissive for bring-up */
++#endif
++
+ int
+ amfi_check_code_signature(void *ctx, struct vnode *vp, struct label *vlabel,
+     int *flags)
+@@ -200,6 +213,10 @@ amfi_check_code_signature(void *ctx, struct vnode *vp, struct label *vlabel,
+     return 0;
+ }
+ 
++#if defined(A80)
++    return 0;  /* Permissive for bring-up */
++#endif
++
+ int
+ amfi_check_proc_allow(void *ctx, struct proc *p, struct label *plabel,
+     int *flags)
+@@ -250,6 +267,10 @@ amfi_check_proc_allow(void *ctx, struct proc *p, struct label *plabel,
+     return 0;
+ }
+ 
++#if defined(A80)
++    return 0;  /* Permissive for bring-up */
++#endif
++
+ /* Existing AMFI code continues... */
+diff --git a/security/mac_sandbox/sandbox.c b/security/mac_sandbox/sandbox.c
+index xxxxxxx..a80sbox 100644
+--- a/security/mac_sandbox/sandbox.c
++++ b/security/mac_sandbox/sandbox.c
+@@ -50,6 +50,12 @@
+ 
+ static int sandbox_initialized = 0;
+ 
++#if defined(A80)
++/* Permissive sandbox for A80 bring-up */
++static int sandbox_permissive = 1;
++#endif
++
+ int
+ sandbox_init(void)
+ {
+@@ -100,6 +106,12 @@ sandbox_check(void *ctx, struct ucred *cred, struct label *label,
+ 
+     if (!sandbox_initialized)
+         return 0;
+ 
++#if defined(A80)
++    if (sandbox_permissive)
++        return 0;
++#endif
++
+     /* Existing sandbox checks... */
+ }
+diff --git a/security/keystore/keystore.c b/security/keystore/keystore.c
+index xxxxxxx..a80ks 100644
+--- a/security/keystore/keystore.c
++++ b/security/keystore/keystore.c
+@@ -100,6 +100,12 @@
+ 
+ int keystore_init(void)
+ {
++#if defined(A80)
++    /* Stub keystore for A80 bring-up - no SEP */
++    return 0;
++#endif
++
+     /* Existing keystore init... */
+ }

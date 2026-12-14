@@ -1,0 +1,50 @@
+name: Build XNU for A80
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'xnu/**'
+      - 'pexpert/**'
+      - 'makedefs/**'
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 120
+    
+    steps:
+      - name: Checkout ios-sweet
+        uses: actions/checkout@v4
+        with:
+          repository: dipa-studio/ios-sweet
+          ref: main
+          path: ios-sweet
+      
+      - name: Checkout A80 patches
+        uses: actions/checkout@v4
+        with:
+          path: ios-a80
+      
+      - name: Apply A80 patches
+        run: |
+          cd ios-sweet
+          git apply ../ios-a80/patches/0001-a80-machine-config.patch
+          git apply ../ios-a80/patches/0062-a80-touch-power-battery.patch
+          cp ../ios-a80/A80.h pexpert/pexpert/arm64/
+      
+      - name: Build XNU
+        run: |
+          cd ios-sweet
+          git submodule update --init --recursive
+          docker run --rm -v $(pwd):/src -w /src \
+            -e MACHINE_CONFIG=A80 \
+            -e SDK=iphoneos \
+            blacktop/darwin-xnu-build:latest
+      
+      - name: Upload kernel
+        uses: actions/upload-artifact@v4
+        with:
+          name: xnu-kernel
+          path: ios-sweet/out/kernel.development.a80
+          retention-days: 7

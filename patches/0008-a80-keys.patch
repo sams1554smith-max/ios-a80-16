@@ -1,0 +1,119 @@
+diff --git a/bsd/dev/a80_keys.c b/bsd/dev/a80_keys.c
+new file mode 100644
+index 0000000..a80keys
+--- /dev/null
++++ b/bsd/dev/a80_keys.c
+@@ -0,0 +1,300 @@
++/*
++ * Hardware keys driver for Qualcomm sdmmagpie (Galaxy A80)
++ * Power key: PMIC PON (via SPMI SID 4)
++ * Volume keys: PMIC GPIO via SPMI
++ * Based on sweet_keys.c from ios-sweet
++ */
++#if defined(ARM64_BOARD_CONFIG_A80)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/kernel.h>
++#include <machine/machine_routines.h>
++#include <IOKit/hid/IOHIDKeys.h>
++
++extern int a80_spmi_read_reg(uint8_t sid, uint16_t addr, uint8_t *value);
++extern int a80_spmi_write_reg(uint8_t sid, uint16_t addr, uint8_t value);
++extern void sweet_hid_key(int key, int down);
++
++#define PM6150_SID         0x04
++
++/* PM6150 PON (Power On) register - handles power key */
++#define PM6150_PON_BASE    0x14000
++#define PM6150_PON_STATUS  (PM6150_PON_BASE + 0x00)
++#define PM6150_PON_IRQ_EN  (PM6150_PON_BASE + 0x04)
++#define PM6150_PON_IRQ_ST  (PM6150_PON_BASE + 0x08)
++
++/* PM6150L GPIO for volume keys */
++#define PM6150L_GPIO_BASE  0x18000
++#define PM6150L_GPIO2      (PM6150L_GPIO_BASE + 0x20)  /* Volume up */
++#define PM6150L_GPIO3      (PM6150L_GPIO_BASE + 0x30)  /* Volume down */
++
++static bool a80_keys_initialized = false;
++
++static int
++a80_keys_read_pon(void)
++{
++    uint8_t val;
++    if (a80_spmi_read_reg(PM6150_SID, PM6150_PON_STATUS, &val) == 0) {
++        return val & 0x1;  /* PON status bit */
++    }
++    return -1;
++}
++
++static int
++a80_keys_read_gpio(uint16_t gpio_reg)
++{
++    uint8_t val;
++    if (a80_spmi_read_reg(PM6150_SID, gpio_reg, &val) == 0) {
++        return val & 0x1;  /* GPIO input value */
++    }
++    return -1;
++}
++
++void
++a80_keys_init(void)
++{
++    /* Enable PON interrupt */
++    a80_spmi_write_reg(PM6150_SID, PM6150_PON_IRQ_EN, 0x1);
++
++    /* Configure GPIO2/3 as inputs with pull-up for volume keys */
++    a80_spmi_write_reg(PM6150_SID, PM6150L_GPIO2, 0x4);  /* Input, pull-up */
++    a80_spmi_write_reg(PM6150_SID, PM6150L_GPIO3, 0x4);  /* Input, pull-up */
++    a80_spmi_write_reg(PM6150_SID, PM6150L_GPIO2 + 4, 0x1);  /* Enable interrupt */
++    a80_spmi_write_reg(PM6150_SID, PM6150L_GPIO3 + 4, 0x1);  /* Enable interrupt */
++
++    a80_keys_initialized = true;
++    printf("A80 Keys: initialized (PON + Volume via PM6150 SPMI)\n");
++}
++
++/* Polling function for keys - called from timer */
++void
++a80_keys_poll(void)
++{
++    if (!a80_keys_initialized) return;
++
++    static int last_power = 1, last_vol_up = 1, last_vol_down = 1;
++
++    /* Power key (active low) */
++    int power = a80_keys_read_pon();
++    if (power >= 0 && power != last_power) {
++        sweet_hid_key(NX_KEYTYPE_POWER, !power);  /* Active low */
++        last_power = power;
++    }
++
++    /* Volume up (active low) */
++    int vol_up = a80_keys_read_gpio(PM6150L_GPIO2);
++    if (vol_up >= 0 && vol_up != last_vol_up) {
++        sweet_hid_key(NX_KEYTYPE_SOUND_UP, !vol_up);
++        last_vol_up = vol_up;
++    }
++
++    /* Volume down (active low) */
++    int vol_down = a80_keys_read_gpio(PM6150L_GPIO3);
++    if (vol_down >= 0 && vol_down != last_vol_down) {
++        sweet_hid_key(NX_KEYTYPE_SOUND_DOWN, !vol_down);
++        last_vol_down = vol_down;
++    }
++}
++
++#endif /* ARM64_BOARD_CONFIG_A80 */
+diff --git a/bsd/conf/files.arm64 b/bsd/conf/files.arm64
+index xxxxxxx..a80keysconf 100644
+--- a/bsd/conf/files.arm64
++++ b/bsd/conf/files.arm64
+@@ -10,6 +10,7 @@
+ bsd/dev/sweet_keys.c			optional iokitcpp
+ bsd/dev/sweet_touch.c			optional iokitcpp
+ bsd/dev/a80_rpmh.c			optional iokitcpp
+ bsd/dev/a80_spmi.c			optional iokitcpp
+ bsd/dev/a80_touch.c			optional iokitcpp
++bsd/dev/a80_keys.c			optional iokitcpp
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
