@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
   push:
     paths:
-      - 'xnu/**'
-      - 'pexpert/**'
-      - 'makedefs/**'
+      - xnu/**
+      - pexpert/**
+      - makedefs/**
 
 jobs:
   build:
@@ -26,21 +26,22 @@ jobs:
         with:
           path: ios-a80
       
-      - name: Apply A80 patches
+      - name: Initialize submodules
         run: |
           cd ios-sweet
-          git apply ../ios-a80/patches/0001-a80-machine-config.patch
-          git apply ../ios-a80/patches/0062-a80-touch-power-battery.patch
-          cp ../ios-a80/A80.h pexpert/pexpert/arm64/
+          git submodule update --init --recursive
+      
+      - name: Apply A80 patches
+        run: |
+          cd ios-sweet/xnu
+          git apply ../../ios-a80/patches/0001-a80-machine-config.patch
+          git apply ../../ios-a80/patches/0062-a80-touch-power-battery.patch
+          cp ../../ios-a80/A80.h pexpert/pexpert/arm64/
       
       - name: Build XNU
         run: |
           cd ios-sweet
-          git submodule update --init --recursive
-          docker run --rm -v $(pwd):/src -w /src \
-            -e MACHINE_CONFIG=A80 \
-            -e SDK=iphoneos \
-            blacktop/darwin-xnu-build:latest
+          docker run --rm -v /mnt/c/Users/ooga/Claude Code/iOS 16 port for Galaxy A80:/src -w /src             -e MACHINE_CONFIG=A80             -e SDK=iphoneos             blacktop/darwin-xnu-build:latest
       
       - name: Upload kernel
         uses: actions/upload-artifact@v4
