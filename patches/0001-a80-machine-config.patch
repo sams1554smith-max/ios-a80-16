@@ -1,5 +1,5 @@
 diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
-index 8460893..a80def 100644
+index 8460893..9a748ea 100644
 --- a/makedefs/MakeInc.def
 +++ b/makedefs/MakeInc.def
 @@ -29,7 +29,7 @@ SUPPORTED_ARM64_MACHINE_CONFIGS = NONE
@@ -32,7 +32,7 @@ index 8460893..a80def 100644
  endif
  
 diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
-index 133b07f..a80proc 100644
+index 133b07f..e01c124 100644
 --- a/osfmk/arm64/proc_reg.h
 +++ b/osfmk/arm64/proc_reg.h
 @@ -213,6 +213,14 @@
@@ -51,7 +51,7 @@ index 133b07f..a80proc 100644
  
  /* I-Cache. */
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index c40c6ea..a80sleh 100644
+index c40c6ea..9888608 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
 @@ -32,6 +32,7 @@
@@ -114,7 +114,7 @@ index c40c6ea..a80sleh 100644
  	entropy_collect();
  
 diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
-index e5336e5..a80start 100644
+index e5336e5..f8d0d2e 100644
 --- a/osfmk/arm64/start.s
 +++ b/osfmk/arm64/start.s
 @@ -745,11 +745,11 @@ common_start:
@@ -132,7 +132,7 @@ index e5336e5..a80start 100644
  #if (!CONFIG_KERNEL_INTEGRITY || (CONFIG_KERNEL_INTEGRITY && !defined(KERNEL_INTEGRITY_WT)))
  	/* Watchtower
 diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
-index 3ad743f..a80fiq 100644
+index 3ad743f..4ec6989 100644
 --- a/pexpert/arm/pe_fiq.c
 +++ b/pexpert/arm/pe_fiq.c
 @@ -141,11 +141,25 @@ pe_init_fiq()
@@ -200,7 +200,7 @@ index 3ad743f..a80fiq 100644
  #else
  void
 diff --git a/pexpert/pexpert/arm64/Makefile b/pexpert/pexpert/arm64/Makefile
-index 8226b8c..a80mk 100644
+index 8226b8c..c7d274f 100644
 --- a/pexpert/pexpert/arm64/Makefile
 +++ b/pexpert/pexpert/arm64/Makefile
 @@ -17,7 +17,8 @@ PRIVATE_KERNELFILES = \
@@ -215,13 +215,13 @@ index 8226b8c..a80mk 100644
  # Headers installed into System.framework/PrivateHeaders (userspace internal SDK only).
 diff --git a/pexpert/pexpert/arm64/A80.h b/pexpert/pexpert/arm64/A80.h
 new file mode 100644
-index 0000000..a80hdr
+index 0000000..a044ad0
 --- /dev/null
 +++ b/pexpert/pexpert/arm64/A80.h
 @@ -0,0 +1,75 @@
 +/*
-+ * Board config for the Samsung Galaxy A80 ("r1q", Qualcomm SDMMAGPIE /
-+ * Snapdragon 730G SM7150-AB): Kryo 470 = Cortex-A76 + Cortex-A55, ARMv8.2, no PAC.
++ * Board config for the Redmi Note 10 Pro ("a80", Qualcomm SDMMAGPIE /
++ * Snapdragon 732G): Kryo 470 = Cortex-A76 + Cortex-A55, ARMv8.2, no PAC.
 + *
 + * Generic ARM like BCM2837 (no APPLE_ARM64_ARCH_FAMILY: none of Apple's
 + * implementation-defined system registers exist), 16K pages and GICv3 like
@@ -236,7 +236,7 @@ index 0000000..a80hdr
 +#define NO_MONITOR                1
 +#define NO_ECORE                  1
 +
-+#define A80                       1
++#define A80                     1
 +
 +#define ARM_ARCH_TIMER
 +#define __ARM_ARCH__              8
@@ -260,8 +260,8 @@ index 0000000..a80hdr
 + * virt, hyp) instead of the usual 13/14/11/10: the virtual timer XNU uses
 + * (CNTV) is INTID 16 + 3 = 19.
 + */
-+#define A80_VTIMER_INTID          19
-+#define A80_IPI_SGI               1       // SGI used for cross-CPU signals
++#define A80_VTIMER_INTID        19
++#define A80_IPI_SGI             1       // SGI used for cross-CPU signals
 +
 +#define GIC_SPURIOUS_IRQ          1023    // IRQ no. for GIC spurious interrupt
 +
@@ -295,7 +295,7 @@ index 0000000..a80hdr
 +
 +#endif /* ! _PEXPERT_ARM64_A80_H */
 diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
-index 9454534..a80cfg 100644
+index 9454534..88e524a 100644
 --- a/pexpert/pexpert/arm64/board_config.h
 +++ b/pexpert/pexpert/arm64/board_config.h
 @@ -97,6 +97,17 @@
@@ -315,3 +315,4 @@ index 9454534..a80cfg 100644
 +
  #ifdef ARM64_BOARD_CONFIG_VMAPPLE
  #include <pexpert/arm64/VMAPPLE.h>
+ 
