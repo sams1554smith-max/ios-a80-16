@@ -14,22 +14,18 @@ jobs:
     timeout-minutes: 120
     
     steps:
-      - name: Checkout ios-sweet
+      - name: Checkout ios-sweet with submodules
         uses: actions/checkout@v4
         with:
           repository: dipa-studio/ios-sweet
           ref: main
           path: ios-sweet
+          submodules: recursive
       
       - name: Checkout A80 patches
         uses: actions/checkout@v4
         with:
           path: ios-a80
-      
-      - name: Initialize submodules
-        run: |
-          cd ios-sweet
-          git submodule update --init --recursive
       
       - name: Apply A80 patches
         run: |
