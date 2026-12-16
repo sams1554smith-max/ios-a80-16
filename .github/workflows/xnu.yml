@@ -27,6 +27,17 @@ jobs:
         with:
           path: ios-a80
       
+      - name: Debug - list files
+        run: |
+          echo "=== ios-sweet ==="
+          ls -la ios-sweet/
+          echo "=== ios-sweet/xnu ==="
+          ls -la ios-sweet/xnu/
+          echo "=== ios-a80 ==="
+          ls -la ios-a80/
+          echo "=== ios-a80/patches ==="
+          ls -la ios-a80/patches/
+      
       - name: Apply A80 patches
         run: |
           cd ios-sweet/xnu
