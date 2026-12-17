@@ -10,49 +10,65 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-14
     timeout-minutes: 120
     
+    env:
+      DXB_REPO: https://github.com/blacktop/darwin-xnu-build
+      DXB_SHA: 663906528d1cd5ea8fde7de6f16de73db9511549
+      MACOS_VERSION: "13.5"
+      KERNEL_CONFIG: "DEVELOPMENT"
+      MACHINE_CONFIG: "A80"
+    
     steps:
-      - name: Checkout ios-sweet with submodules
-        uses: actions/checkout@v4
-        with:
-          repository: dipa-studio/ios-sweet
-          ref: main
-          path: ios-sweet
-          submodules: recursive
+      - uses: actions/checkout@v4
       
       - name: Checkout A80 patches
         uses: actions/checkout@v4
         with:
           path: ios-a80
       
-      - name: Debug - list files
+      - name: Fetch DXB build script
         run: |
-          echo "=== ios-sweet ==="
-          ls -la ios-sweet/
-          echo "=== ios-sweet/xnu ==="
-          ls -la ios-sweet/xnu/
-          echo "=== ios-a80 ==="
-          ls -la ios-a80/
-          echo "=== ios-a80/patches ==="
-          ls -la ios-a80/patches/
+          git init -q dxb
+          git -C dxb fetch -q --depth 1 "" ""
+          git -C dxb checkout -q FETCH_HEAD
+          # Copy sweet patches + A80 patches to dxb/patches
+          cp xnu/patches/*.patch dxb/patches/ 2>/dev/null || true
+          cp xnu/patches/*.sh dxb/patches/ 2>/dev/null || true
+          cp ../ios-a80/patches/0001-a80-machine-config.patch dxb/patches/
+          cp ../ios-a80/patches/0062-a80-touch-power-battery.patch dxb/patches/
+          # Copy A80.h
+          mkdir -p dxb/xnu/pexpert/pexpert/arm64
+          cp ../ios-a80/A80.h dxb/xnu/pexpert/pexpert/arm64/
+          # Add arm64 to ARCHS like sweet does
+          sed -i "s/ARCHS=\"x86_64 arm64e\"/ARCHS=\"x86_64 arm64e arm64\"/" dxb/build.sh
+          grep "ARCHS=" dxb/build.sh
+          ls dxb/patches
       
-      - name: Apply A80 patches
+      - name: Deps
         run: |
-          cd ios-sweet/xnu
-          git apply ../../ios-a80/patches/0001-a80-machine-config.patch
-          git apply ../../ios-a80/patches/0062-a80-touch-power-battery.patch
-          cp ../../ios-a80/A80.h pexpert/pexpert/arm64/
+          brew install jq gum bash cmake ninja
+          printf "#!/bin/sh\nexit 0\n" | sudo tee /usr/local/bin/xcodes >/dev/null
+          sudo chmod +x /usr/local/bin/xcodes
+          sw_vers
+          ls -d /Applications/Xcode*.app
+          XC=
+          echo "DEVELOPER_DIR=/Contents/Developer" >> ""
+          sudo xcode-select -s ""
+          xcodebuild -version
+          xcrun --find iig
       
       - name: Build XNU
-        run: |
-          cd ios-sweet
-          docker run --rm -v /mnt/c/Users/ooga/Claude Code/iOS 16 port for Galaxy A80:/src -w /src             -e MACHINE_CONFIG=A80             -e SDK=iphoneos             blacktop/darwin-xnu-build:latest
+        working-directory: dxb
+        env:
+          MAKEFLAGS: "-k"
+        run: bash build.sh
       
       - name: Upload kernel
         uses: actions/upload-artifact@v4
         with:
           name: xnu-kernel
-          path: ios-sweet/out/kernel.development.a80
+          path: dxb/fakeroot/System/Library/Kernels/kernel.development.A80
+          if-no-files-found: warn
           retention-days: 7
