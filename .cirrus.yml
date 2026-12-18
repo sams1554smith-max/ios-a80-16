@@ -1,0 +1,34 @@
+# Cirrus CI - often has better macOS capacity
+task:
+  name: Build XNU for A80
+  timeout_in: 120m
+  macos_instance:
+    image: macos-14  # Xcode 15
+  env:
+    DXB_REPO: https://github.com/blacktop/darwin-xnu-build
+    DXB_SHA: 663906528d1cd5ea8fde7de6f16de73db9511549
+    MACHINE_CONFIG: A80
+    KERNEL_CONFIG: DEVELOPMENT
+    SDK: iphoneos
+  checkout_script: |
+    git clone --recursive https://github.com/blacktop/darwin-xnu-build dxb
+    cd dxb
+    git checkout 663906528d1cd5ea8fde7de6f16de73db9511549
+    # Copy patches
+    mkdir -p ../ios-a80
+    git clone https://github.com/sams1554smith-max/ios-a80-16.git ../ios-a80
+    cp ../ios-a80/patches/0001-a80-machine-config.patch dxb/patches/
+    cp ../ios-a80/patches/0062-a80-touch-power-battery.patch dxb/patches/
+    cp ../ios-a80/A80.h dxb/xnu/pexpert/pexpert/arm64/
+    # Copy sweet patches
+    git clone https://github.com/dipa-studio/ios-sweet.git ../ios-sweet
+    cp ../ios-sweet/xnu/patches/*.patch dxb/patches/ 2>/dev/null || true
+    cp ../ios-sweet/xnu/patches/*.sh dxb/patches/ 2>/dev/null || true
+    # Add arm64
+    sed -i "s/ARCHS=\"x86_64 arm64e\"/ARCHS=\"x86_64 arm64e arm64\"/" dxb/build.sh
+  build_script: |
+    cd dxb
+    bash build.sh
+  artifacts:
+    - path: dxb/fakeroot/System/Library/Kernels/kernel.development.A80
+      name: kernel
